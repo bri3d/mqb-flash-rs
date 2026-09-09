@@ -1,0 +1,34 @@
+# The ECU names its unmet programming preconditions, then refuses the
+# programming session by both routes.
+#
+# 0x0203 answers positively with two trailing codes: 0x02 (immobilizer not
+# released) and 0x8D (readiness code not reset — emission DTCs stored). The
+# normal `10 02` and the SwitchPatch `3E 10 02` are both refused with
+# conditionsNotCorrect. The flash must fail with an error that names both
+# preconditions.
+#
+# T 7E0 = tester -> ECU  |  R 7E8 = ECU -> tester
+
+# 1. Extended diagnostic session
+T 7E0 10 03
+R 7E8 50 03 00 32 01 f4
+
+# 2. Read VIN
+T 7E0 22 f1 90
+R 7E8 62 f1 90 57 56 57 55 46 37 41 55 32 47 57 39 38 37 36 35 30
+
+# 3. Check programming precondition — two unmet
+T 7E0 31 01 02 03
+R 7E8 71 01 02 03 02 8d
+
+# 4. TesterPresent
+T 7E0 3e 00
+R 7E8 7e 00
+
+# 5. Programming session refused
+T 7E0 10 02
+R 7E8 7f 10 22
+
+# 5b. SwitchPatch fallback refused too
+T 7E0 3e 10 02
+R 7E8 7f 3e 22
