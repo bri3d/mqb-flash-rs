@@ -1,25 +1,20 @@
-//! mqb-flash-gui — a wizard-style flashing tool for VW control modules.
-//!
-//! The wizard walks one path, one decision per screen:
+//! mqb-flash-gui: wizard-style flashing tool for VW control modules.
 //!
 //! ```text
 //! Interface -> Identify -> Unlock -> Operation -> Firmware -> Preflight -> Confirm -> Flashing -> Done
 //! ```
 //!
-//! Design rules, in priority order:
+//! Rules:
 //!
-//! * **Nothing is flashed that the user did not see described first.** The
-//!   Confirm screen lists the module, the file, every block that will be
-//!   written, and the outcome of every safety check.
-//! * **The ECU is identified, not chosen.** The wizard scans the bus. The user
-//!   only picks when two modules are genuinely indistinguishable (DQ250 vs
-//!   DQ381 share CAN addresses and nothing in the response tells them apart).
-//! * **Warnings never silently become blocks.** A risky immobilizer verdict
-//!   requires an explicit confirmation; it does not disable the button. A check
-//!   that could not run reports that it could not run, and is not treated as a
+//! * The Confirm screen lists the module, file, every block to be written and
+//!   every safety-check result before anything is sent.
+//! * The ECU is identified by scanning the bus. The user picks only when
+//!   candidates are indistinguishable (DQ250 and DQ381 share CAN addresses).
+//! * Warnings never block. A risky immobilizer verdict needs an explicit
+//!   confirmation; a check that could not run is reported as such, not as a
 //!   failure.
-//! * **Work happens off the UI thread.** Preparing a Simos18 full flash means
-//!   LZSS-compressing ~4 MB; doing that inside `update` freezes the window.
+//! * Preparation (LZSS of ~4 MB for a Simos18 full flash) runs off the UI
+//!   thread.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -37,8 +32,8 @@ use mqb_flash_uds::identify::{Candidate, ChannelIdentification};
 use mqb_flash_uds::immo::{ImmoReport, ImmoSnapshot, ImmoSupport, Severity};
 use mqb_flash_uds::unlock::{UnlockProbe, UnlockState};
 use mqb_flash_uds::{
-    flash_blocks, prepare_block, prepare_patch_block, FlashOptions, Interface, ProbeKind,
-    ProbeOutcome, ProgressUpdate, ScanProgress,
+    describe_preconditions, flash_blocks, prepare_block, prepare_patch_block, FlashOptions,
+    Interface, ProbeKind, ProbeOutcome, ProgressUpdate, ScanProgress,
 };
 use mqb_modules::{FlashInfo, PreparedBlockData};
 
@@ -83,7 +78,7 @@ impl Step {
         }
     }
 
-    /// One sentence telling the user what this screen is for.
+    /// One-sentence description of the screen.
     fn blurb(self) -> &'static str {
         match self {
             Step::Interface => {
@@ -91,24 +86,23 @@ impl Step {
                  vehicle on this screen."
             }
             Step::Identify => {
-                "The wizard reads identification records from each control module address \
-                 and works out what is connected."
+                "Identification records are read from each control module address to \
+                 determine what is connected."
             }
             Step::Unlock => {
-                "A Simos ECU only accepts modified software once its bootloader has been \
-                 unlocked. This checks whether that has already been done."
+                "A Simos ECU accepts modified software only after its bootloader is \
+                 unlocked. This checks whether it already is."
             }
             Step::Operation => {
-                "A calibration flash writes only the tune. A full flash rewrites the \
-                 application software as well, and a relock does the same without patching \
-                 the bootloader."
+                "Calibration flash writes only the tune. Full flash also rewrites the \
+                 application software. Relock is a full flash without the bootloader patch."
             }
             Step::Firmware => "Choose the file to write. It is inspected before anything is sent.",
             Step::Preflight => {
                 "Checksums are corrected and the ECU is checked for conditions that would \
                  leave it unable to start."
             }
-            Step::Confirm => "This is exactly what will be written. Nothing has been sent yet.",
+            Step::Confirm => "This is what will be written. Nothing has been sent yet.",
             Step::Flashing => {
                 "Do not disconnect the adapter, switch off the ignition, or close this window."
             }
@@ -122,8 +116,8 @@ impl Step {
 enum Operation {
     /// Every block in the file, with the CBOOT sample-mode patch applied.
     FullFlash,
-    /// Every block in the file, with CBOOT written exactly as the file has it
-    /// — which puts the ECU back to validating signatures.
+    /// Every block in the file, CBOOT unpatched: the ECU validates signatures
+    /// again.
     Relock,
     /// The calibration block only.
     CalibrationFlash,
@@ -165,9 +159,9 @@ struct State {
     socketcan_name: String,
     j2534_dll_path: String,
     stmin_input: String,
-    /// Protocol logging to a file — off unless the user asks for it.
+    /// Protocol logging to a file; opt-in.
     logging_enabled: bool,
-    /// Where that log is going, once it has been opened.
+    /// Log path once opened.
     log_path: Option<PathBuf>,
 
     // Identification
@@ -254,7 +248,7 @@ impl State {
     fn stmin_override(&self) -> Option<u32> {
         let t = self.stmin_input.trim();
         if t.is_empty() {
-            None // fall back to the module's own default
+            None // module default
         } else {
             t.parse::<u32>().ok()
         }
@@ -277,7 +271,7 @@ impl State {
         }
     }
 
-    /// The candidate the user is proceeding with, if one is settled.
+    /// The settled candidate, if any.
     fn selected(&self) -> Option<&Candidate> {
         let ch = self.scan_results.get(self.chosen_channel?)?;
         ch.candidates.get(self.chosen_candidate?)
@@ -287,7 +281,7 @@ impl State {
         self.selected().map(|c| c.flash_info)
     }
 
-    /// Whether the current step's Next button should be enabled.
+    /// Whether the Next button is enabled.
     fn can_advance(&self) -> bool {
         if self.busy.is_some() {
             return false;
@@ -295,9 +289,8 @@ impl State {
         match self.step {
             Step::Interface => self.interface().is_some(),
             Step::Identify => self.selected().is_some(),
-            // A locked ECU may still proceed — the user may want to unlock, and
-            // the operation screen offers that. An Unknown result may proceed
-            // too: the check is advisory and fails open.
+            // Locked and Unknown both proceed: the operation screen offers the
+            // unlock, and the check is advisory (fails open).
             Step::Unlock => self.unlock.is_some(),
             Step::Operation => {
                 self.operation.is_some()
@@ -327,19 +320,16 @@ impl State {
         }
     }
 
-    /// Whether a full flash may be offered at all.
+    /// Whether a full flash may be offered.
     ///
-    /// Choosing an unlock file on the unlock screen says the ECU is locked and
-    /// the next thing to write is the unlock patch. Following that with a full
-    /// flash instead — rewriting the bootloader, application software and tune
-    /// of an ECU that is still locked, from the file picked for the unlock — is
-    /// the way to end up with an ECU that does not run. Unlock first, then come
-    /// back through the wizard for the full flash.
+    /// An unlock file chosen on the unlock screen means the ECU is locked; a
+    /// full flash of a locked ECU from that file leaves it unable to run.
+    /// Unlock first, then run the wizard again.
     fn full_flash_allowed(&self) -> bool {
         self.unlock_file.is_none()
     }
 
-    /// Whether an unlock step applies to the identified module at all.
+    /// Whether the identified module has an unlock step.
     fn unlock_applies(&self) -> bool {
         self.flash_info()
             .is_some_and(mqb_flash_uds::unlock::supports_unlock)
@@ -348,13 +338,13 @@ impl State {
 
 // ─── Firmware inspection ─────────────────────────────────────────────────────
 
-/// What could be learned about a user-supplied file without flashing it.
+/// What was read from a firmware file without flashing it.
 #[derive(Debug, Clone)]
 struct FirmwareInfo {
     path: PathBuf,
     /// Raw block bytes by block number.
     blocks: HashMap<u8, Vec<u8>>,
-    /// Box code read out of the calibration block, when the module has one.
+    /// Box code from the calibration block, if the module has one.
     box_code: Option<String>,
     /// `(block name, software version)` for every block that carries one.
     versions: Vec<(String, String)>,
@@ -386,7 +376,7 @@ fn inspect_firmware(path: &Path, flash_info: &'static FlashInfo) -> Result<Firmw
         .and_then(|cal| Some((cal, blocks.get(&cal)?)))
         .and_then(|(cal, bytes)| {
             let (s, e) = flash_info.box_code_location(cal)?;
-            // Several modules have no box code field at all; it reads as (0, 0).
+            // Modules without a box code field report (0, 0).
             if e <= s || e > bytes.len() {
                 return None;
             }
@@ -428,7 +418,7 @@ fn inspect_firmware(path: &Path, flash_info: &'static FlashInfo) -> Result<Firmw
     })
 }
 
-/// The box code an unlock file must carry, for the identified module.
+/// Box code an unlock file must carry for this module.
 fn required_unlock_box_code(flash_info: &FlashInfo) -> Option<&'static str> {
     flash_info.patch_info.as_ref().map(|p| p.patch_box_code)
 }
@@ -490,7 +480,7 @@ enum Message {
     PostFlashChecked(Vec<String>),
 }
 
-/// Everything the (off-thread) preflight produced.
+/// Result of the off-thread preflight.
 #[derive(Debug)]
 struct PreflightOutcome {
     prepared: Result<Vec<PreparedBlockData>, String>,
@@ -541,7 +531,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     }
                 }
                 Err(e) => {
-                    // Not being able to log is not a reason to stop.
+                    // A logging failure does not stop the wizard.
                     state.logging_enabled = false;
                     state.log_path = None;
                     state.error = Some(format!("Could not start logging: {e}"));
@@ -579,7 +569,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     total,
                 } => {
                     state.busy = Some(format!(
-                        "Probing {} — address {} of {}…",
+                        "Probing {}, address {} of {}…",
                         channel.label,
                         index + 1,
                         total
@@ -599,9 +589,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.busy = None;
             if results.is_empty() {
                 state.error = Some(
-                    "No supported control module answered. Check the adapter, the ignition, \
-                     and that the vehicle is awake."
-                        .into(),
+                    "No supported control module answered. Check the adapter and ignition.".into(),
                 );
             } else {
                 // Pre-select when there is nothing to decide.
@@ -617,7 +605,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::CandidateChosen(ch, idx) => {
             state.chosen_channel = Some(ch);
             state.chosen_candidate = Some(idx);
-            // Choosing a different module invalidates everything downstream.
+            // A different module invalidates everything downstream.
             state.unlock = None;
             state.operation = None;
             state.firmware = None;
@@ -660,17 +648,13 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             match inspect_firmware(&path, flash_info) {
                 Ok(info) => match validate_unlock_file(flash_info, &info) {
                     Ok(()) => {
-                        // Deliberately not `firmware_path`: that field tracks
-                        // the file chosen on the Firmware step, and keeping
-                        // them apart is what distinguishes an unlock file.
+                        // Not `firmware_path`: that tracks the Firmware step;
+                        // an unlock file is identified by being in
+                        // `unlock_file` only.
                         state.unlock_file = Some(path);
                         state.firmware = Some(info);
-                        // Choosing an unlock file *is* choosing the unlock:
-                        // there is nothing else this file can be used for here,
-                        // so the operation is settled and the wizard goes
-                        // straight on to the preflight. Offering to flash it as
-                        // a calibration, or to relock with it, would only invite
-                        // a mistake.
+                        // Choosing an unlock file settles the operation; the
+                        // wizard skips the Operation screen.
                         state.operation = Some(Operation::Unlock);
                         state.prepared = None;
                     }
@@ -690,8 +674,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::ClearUnlockFile => {
             state.unlock_file = None;
             state.unlock_file_error = None;
-            // The unlock screen is the only thing that put a file in
-            // `firmware` without a `firmware_path`; drop it with the choice.
+            // Only the unlock screen sets `firmware` without `firmware_path`.
             if state.firmware_path.is_none() {
                 state.firmware = None;
             }
@@ -703,16 +686,14 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
 
         Message::OperationChosen(op) => {
-            // Defence in depth: the radio is not rendered when a full flash is
-            // disallowed, so this only fires on a stale message.
+            // The radio is hidden when full flash is disallowed; guard stale
+            // messages.
             if op == Operation::FullFlash && !state.full_flash_allowed() {
                 return Task::none();
             }
             state.operation = Some(op);
             state.prepared = None;
-            // The unlock screen puts the unlock file into `firmware`. Switching
-            // to a flash operation must not silently reuse it as the file to
-            // write — that would flash stock software the user never chose.
+            // Do not reuse the unlock file in `firmware` for a flash operation.
             if op != Operation::Unlock && state.firmware_path.is_none() {
                 state.firmware = None;
             }
@@ -783,7 +764,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
     }
 }
 
-/// Move to the next step, kicking off whatever work that step needs.
+/// Move to the next step and start its work.
 fn advance(state: &mut State) -> Task<Message> {
     state.error = None;
     match state.step {
@@ -801,9 +782,7 @@ fn advance(state: &mut State) -> Task<Message> {
             }
         }
         Step::Unlock => {
-            // A file chosen here is the unlock file and the operation is already
-            // settled, so skip the operation screen entirely — the only choices
-            // it could offer for this file are wrong ones.
+            // An unlock file settles the operation; skip the Operation screen.
             if state.unlock_file.is_some() && state.firmware.is_some() {
                 state.step = Step::Preflight;
                 start_preflight(state)
@@ -850,7 +829,7 @@ fn previous_step(state: &State) -> Step {
             }
         }
         Step::Confirm => Step::Preflight,
-        // No going back once bytes are on the wire.
+        // No Back once flashing has started.
         Step::Flashing => Step::Flashing,
         Step::Done => Step::Done,
     }
@@ -867,11 +846,9 @@ fn start_scan(state: &mut State) -> Task<Message> {
     state.chosen_candidate = None;
     state.chosen_channel = None;
 
-    // A stream rather than a future: the sweep spends up to `IDENT_TIMEOUT` on
-    // every silent channel, which on a bench is two of the three, so reporting
-    // each channel as it is tried keeps that visible. One connection for the
-    // whole sweep where the interface allows it — opening a J2534 device per
-    // channel is seconds of dead time each.
+    // A stream, not a future: each silent channel costs `IDENT_TIMEOUT`, so
+    // report per channel. One connection for the whole sweep where the
+    // interface allows; a J2534 open per channel costs seconds each.
     Task::stream(iced::stream::channel(
         16,
         move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
@@ -909,8 +886,8 @@ fn start_unlock_probe(state: &mut State) -> Task<Message> {
     })
 }
 
-/// Correct checksums, compress and encrypt every block, and take the
-/// immobilizer snapshot. All of it off the UI thread.
+/// Fix checksums, compress and encrypt every block, take the immobilizer
+/// snapshot; all off the UI thread.
 fn start_preflight(state: &mut State) -> Task<Message> {
     let (Some(interface), Some(flash_info), Some(firmware), Some(operation)) = (
         state.interface(),
@@ -923,14 +900,13 @@ fn start_preflight(state: &mut State) -> Task<Message> {
     state.busy = Some("Preparing…".into());
     state.risk_acknowledged = false;
 
-    // The immobilizer check applies to any operation that rewrites CALIBRATION,
-    // not just a full flash — see `immo_check_applies`. The research covers
-    // Simos only, hence the `ImmoSupport` token.
+    // Applies to any operation that rewrites CAL (see `immo_check_applies`);
+    // `ImmoSupport` limits it to Simos.
     let writes_cal = immo_check_applies(flash_info, &firmware, operation);
     let want_immo = writes_cal && ImmoSupport::for_module(flash_info).is_some();
 
     Task::future(async move {
-        // Compression is CPU-bound and multi-megabyte: keep it off the runtime.
+        // Compression is CPU-bound; keep it off the async runtime.
         let prep =
             tokio::task::spawn_blocking(move || prepare_blocks(flash_info, &firmware, operation))
                 .await
@@ -950,8 +926,7 @@ fn start_preflight(state: &mut State) -> Task<Message> {
                             let report = mqb_flash_uds::assess_immo(&snap);
                             (Some(snap), Some(report))
                         }
-                        // Fail open: an unreachable check is reported as
-                        // unverifiable, never as a reason to stop.
+                        // Fail open: unreachable is reported as unverifiable.
                         _ => (None, None),
                     }
                 }
@@ -970,15 +945,13 @@ fn start_preflight(state: &mut State) -> Task<Message> {
     })
 }
 
-/// Whether the immobilizer pre-flight is relevant to this operation.
+/// Whether the immobilizer pre-flight applies to this operation.
 ///
-/// Two things have to be true. **The calibration block is written**: the
-/// power-class allow-list (`strVarTun`) that the anti-tuning interlock tests
-/// `idxTun` against lives in the calibration area, so a calibration-only flash
-/// can trip the interlock just as a full flash can. **The ECU will then run the
-/// application software**: `CheckTuning` lives in ImoDat's periodic ASW task, so
-/// an unlock — which writes CAL but leaves the ECU in the bootloader — never
-/// runs the interlock and has nothing to predict.
+/// Requires both: the CAL block is written (the `strVarTun` allow-list that
+/// the anti-tuning interlock checks `idxTun` against lives in CAL, so a
+/// calibration flash can trip it too), and the ECU will then run ASW
+/// (`CheckTuning` is in ImoDat's periodic ASW task; an unlock leaves the ECU
+/// in the bootloader, so it never runs).
 fn immo_check_applies(
     flash_info: &FlashInfo,
     firmware: &FirmwareInfo,
@@ -992,11 +965,11 @@ fn immo_check_applies(
         .is_some_and(|cal| firmware.blocks.contains_key(&cal))
 }
 
-/// Fix checksums then compress+encrypt, in that order.
+/// Fix checksums, then compress and encrypt.
 ///
-/// The order is load-bearing: for DQ381 and Haldex the UDS block checksum is a
-/// CRC-32 of the plain block, so it has to be taken after the internal
-/// checksums are corrected and before compression.
+/// Order matters: DQ381 and Haldex UDS block checksums are a CRC-32 of the
+/// plain block, taken after internal checksums are fixed and before
+/// compression.
 fn prepare_blocks(
     flash_info: &'static FlashInfo,
     firmware: &FirmwareInfo,
@@ -1004,18 +977,14 @@ fn prepare_blocks(
 ) -> (Result<Vec<PreparedBlockData>, String>, Vec<String>) {
     let mut raw = firmware.blocks.clone();
 
-    // A full flash of a Simos ECU applies the CBOOT sample-mode patch, which is
-    // what makes the ECU accept modified software. A relock is the same flash
-    // with that patch left off, putting the signature-checking bootloader back.
+    // Full flash applies the CBOOT sample-mode patch (accepts modified
+    // software); relock is the same flash without it.
     let cboot = flash_info
         .block_to_number("CBOOT")
         .filter(|n| raw.contains_key(n));
     if operation == Operation::Relock && cboot.is_none() {
         return (
-            Err(
-                "This file does not contain a bootloader block, so it cannot relock the ECU."
-                    .into(),
-            ),
+            Err("This file has no bootloader block, so it cannot relock the ECU.".into()),
             Vec::new(),
         );
     }
@@ -1052,7 +1021,7 @@ fn prepare_blocks(
             let Some(patch_info) = flash_info.patch_info.as_ref() else {
                 return (Err("This module has no unlock patch.".into()), notes);
             };
-            // Order matters: 1..4, then the patch, then CAL last.
+            // Unlock order: 1..4, patch, CAL last.
             for n in [1u8, 2, 3, 4] {
                 let Some(bytes) = raw.get(&n) else {
                     return (Err(format!("The file is missing block {n}.")), notes);
@@ -1083,17 +1052,17 @@ fn validate_unlock_file(flash_info: &FlashInfo, info: &FirmwareInfo) -> Result<(
     let Some(required) = required_unlock_box_code(flash_info) else {
         return Err("This module does not support unlocking.".into());
     };
-    // The stored value carries a `__NNNN` version suffix; only the part number
-    // is compared, exactly as the reference tool does.
+    // The stored value has a `__NNNN` version suffix; compare the part number
+    // only, as the reference tool does.
     let required_part = required.split('_').next().unwrap_or(required);
 
     match info.box_code.as_deref() {
         Some(found) if found == required_part => Ok(()),
         Some(found) => Err(format!(
-            "This file is for box code {found}, but the unlock for this ECU is built \
-             against {required_part} (file {required}). Only that exact file will work — \
-             the patch is compiled for those precise software addresses, and flashing it \
-             against any other version will not produce a working ECU."
+            "This file is for box code {found}, but the unlock patch for this ECU is built \
+             against {required_part} (file {required}). The patch is compiled for that \
+             version's addresses; flashing it with any other version will not produce a \
+             working ECU."
         )),
         None => Err(
             "No box code could be read from this file's calibration block, so it cannot be \
@@ -1120,10 +1089,10 @@ fn start_flash(state: &mut State) -> Task<Message> {
         blocks,
         opts: FlashOptions {
             interface,
-            patch_cboot: false, // already applied during preparation
+            patch_cboot: false, // applied during preparation
             stmin_override: state.stmin_override(),
             workshop_code: mqb_flash_uds::workshop::FALLBACK_WORKSHOP_CODE,
-            progress_tx: None, // the subscription fills this in
+            progress_tx: None, // set by the subscription
         },
     });
     state.step = Step::Flashing;
@@ -1163,12 +1132,20 @@ fn handle_progress(state: &mut State, update: ProgressUpdate) -> Task<Message> {
         }
         ProgressUpdate::ReadVin { vin } => {
             state.progress = 0.03;
-            state.progress_step = format!("Connected — VIN {vin}");
+            state.progress_step = format!("Connected, VIN {vin}");
             state.log(format!("VIN: {vin}"));
         }
         ProgressUpdate::CheckingPreconditions => {
             state.progress = 0.04;
             state.progress_step = "Checking programming preconditions…".into();
+        }
+        ProgressUpdate::PreconditionsUnmet(unmet) => {
+            state.log(format!(
+                "Warning: {} unmet programming precondition(s); \
+                 programming may be refused:\n{}",
+                unmet.len(),
+                describe_preconditions(unmet)
+            ));
         }
         ProgressUpdate::ProgrammingSession => {
             state.progress = 0.05;
@@ -1254,7 +1231,7 @@ fn handle_progress(state: &mut State, update: ProgressUpdate) -> Task<Message> {
     Task::none()
 }
 
-/// Re-read the immobilizer state and diff it against the pre-flash snapshot.
+/// Re-read the immobilizer state and diff against the pre-flash snapshot.
 fn start_post_flash_check(state: &mut State) -> Task<Message> {
     let (Some(interface), Some(flash_info), Some(before)) = (
         state.interface(),
@@ -1268,7 +1245,7 @@ fn start_post_flash_check(state: &mut State) -> Task<Message> {
     };
 
     Task::future(async move {
-        // The ECU has just hard-reset; give it a moment to come back up.
+        // The ECU has just reset; wait for it to come back.
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         let findings =
             match mqb_flash_uds::probe(&interface, flash_info, ProbeKind::Immobilizer(support))
@@ -1277,14 +1254,12 @@ fn start_post_flash_check(state: &mut State) -> Task<Message> {
                 Ok(ProbeOutcome::Immobilizer(after)) => {
                     mqb_flash_uds::diff_after_flash(&before, &after)
                         .into_iter()
-                        .map(|f| format!("{} — {}", f.message, f.detail))
+                        .map(|f| format!("{}: {}", f.message, f.detail))
                         .collect()
                 }
-                _ => vec![
-                    "The immobilizer state could not be re-read after the flash. \
-                 This is not itself a fault; try reading it again with the ignition on."
-                        .to_owned(),
-                ],
+                _ => vec!["Immobilizer state could not be re-read after the flash. \
+                 Not a fault by itself; retry with the ignition on."
+                    .to_owned()],
             };
         Message::PostFlashChecked(findings)
     })
@@ -1480,7 +1455,7 @@ fn view_interface(state: &State) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     );
 
-    // Must be on before scanning — nothing already past can be logged.
+    // Must be on before scanning; earlier traffic is not logged.
     col = col.push(
         iced::widget::checkbox(state.logging_enabled)
             .label("Write a protocol log (every UDS request and response)")
@@ -1494,12 +1469,11 @@ fn view_interface(state: &State) -> Element<'_, Message> {
 }
 
 fn view_identify(state: &State) -> Element<'_, Message> {
-    // The live per-channel status is already rendered above the body from
-    // `state.busy`; repeating a static line here would only contradict it.
+    // Per-channel status is rendered above the body from `state.busy`.
     if state.busy.is_some() {
         return text(
             "Each address gets a moment to answer, so this takes a few seconds. \
-             Addresses with no module fitted stay silent — that is expected.",
+             Addresses with no module fitted stay silent; that is expected.",
         )
         .size(13)
         .into();
@@ -1516,9 +1490,9 @@ fn view_identify(state: &State) -> Element<'_, Message> {
         if ident.is_ambiguous() {
             group = group.push(callout(
                 "Two modules are possible",
-                "These control modules share the same CAN addresses and report the same \
-                 records, so the wizard cannot tell them apart. Choose the one fitted to \
-                 this car — flashing the wrong one will not work.",
+                "These control modules share CAN addresses and report the same records, \
+                 so they cannot be told apart. Choose the one fitted to this car; \
+                 flashing the wrong one will not work.",
             ));
         }
 
@@ -1526,7 +1500,7 @@ fn view_identify(state: &State) -> Element<'_, Message> {
             let chosen = state.chosen_channel == Some(ci) && state.chosen_candidate == Some(idx);
             group = group.push(
                 radio(
-                    format!("{} — {:?}", cand.module_name, cand.confidence),
+                    format!("{} ({:?})", cand.module_name, cand.confidence),
                     (ci, idx),
                     chosen.then_some((ci, idx)),
                     move |(c, i)| Message::CandidateChosen(c, i),
@@ -1547,11 +1521,8 @@ fn view_identify(state: &State) -> Element<'_, Message> {
     col.into()
 }
 
-/// The identification records the module returned, as a label/value table.
-///
-/// Purely informational — nothing here selects a module — so it sits below the
-/// candidate radios. Records the module refused are simply absent; modules
-/// differ in what they answer, and a page of blank rows would read as a fault.
+/// Identification records as a label/value table. Informational only;
+/// records the module refused are omitted rather than shown blank.
 fn view_module_info<'a>(ident: &'a ChannelIdentification) -> Element<'a, Message> {
     let values = mqb_flash_uds::identify::info_values(&ident.dids);
     if values.is_empty() {
@@ -1593,15 +1564,15 @@ fn view_unlock(state: &State) -> Element<'_, Message> {
         UnlockState::Unlocked => {
             col = col.push(callout(
                 "This ECU is unlocked",
-                "The bootloader reports an X-prefixed hardware version, which means the \
-                 sample-mode patch is present. It will accept modified software.",
+                "The bootloader reports an X-prefixed hardware version: the sample-mode \
+                 patch is present and modified software is accepted.",
             ));
         }
         UnlockState::Locked => {
             col = col.push(callout(
                 "This ECU is locked",
-                "The bootloader reports a stock hardware version, so the ECU still checks \
-                 signatures and will reject modified software. Unlock it first.",
+                "The bootloader reports a stock hardware version: signatures are still \
+                 checked and modified software is rejected. Unlock first.",
             ));
             col = col.push(unlock_file_picker(state));
         }
@@ -1612,14 +1583,12 @@ fn view_unlock(state: &State) -> Element<'_, Message> {
             ));
             col = col.push(
                 text(
-                    "You can continue, but modified software will be rejected if the ECU \
-                     turns out to be locked. If you are not sure, unlocking an ECU that is \
-                     already unlocked is harmless.",
+                    "You can continue, but modified software is rejected if the ECU is \
+                     locked. Unlocking an already unlocked ECU is harmless.",
                 )
                 .size(13),
             );
-            // Fail open: not being able to read the state must not take the
-            // unlock option away.
+            // Fail open: an unreadable state keeps the unlock option.
             col = col.push(unlock_file_picker(state));
         }
     }
@@ -1639,10 +1608,10 @@ fn unlock_file_picker(state: &State) -> Element<'_, Message> {
     let mut col = column![
         text("To unlock, supply the stock firmware file").size(16),
         text(format!(
-            "Only one file works for this ECU: the stock firmware for box code {required_part} \
-             (typically named FL_{required}.frf). The unlock patch is compiled against those \
-             exact software addresses — any other version, even a newer one for the same car, \
-             will not produce a working ECU."
+            "Only the stock firmware for box code {required_part} works (typically \
+             FL_{required}.frf). The unlock patch is compiled against that version's \
+             addresses; any other version, even a newer one for the same car, will not \
+             produce a working ECU."
         ))
         .size(13),
     ]
@@ -1671,7 +1640,7 @@ fn unlock_file_picker(state: &State) -> Element<'_, Message> {
     } else if state.unlock_file.is_some() {
         col = col.push(
             row![
-                text("File accepted — continuing will unlock this ECU.").size(13),
+                text("File accepted. Continuing will unlock this ECU.").size(13),
                 button("Clear")
                     .on_press(Message::ClearUnlockFile)
                     .padding([4, 10]),
@@ -1679,13 +1648,8 @@ fn unlock_file_picker(state: &State) -> Element<'_, Message> {
             .spacing(10)
             .align_y(Alignment::Center),
         );
-        col = col.push(
-            text(
-                "Clearing the file gives up on the unlock and returns to the list of flash \
-                 operations.",
-            )
-            .size(12),
-        );
+        col = col
+            .push(text("Clear drops the unlock and returns to the flash operation list.").size(12));
     }
 
     col.into()
@@ -1694,9 +1658,8 @@ fn unlock_file_picker(state: &State) -> Element<'_, Message> {
 fn view_operation(state: &State) -> Element<'_, Message> {
     let mut col = column![].spacing(10);
 
-    // The unlock is chosen by picking a file on the unlock screen, which then
-    // goes straight to the preflight — this screen is only ever reached when no
-    // unlock file is pending, so it offers no unlock option of its own.
+    // Unlock is chosen on the unlock screen and skips this one, so no unlock
+    // option here.
     let definitely_locked = matches!(
         state.unlock.as_ref().map(|u| &u.state),
         Some(UnlockState::Locked)
@@ -1719,8 +1682,7 @@ fn view_operation(state: &State) -> Element<'_, Message> {
             .padding(iced::Padding::new(0.0).bottom(6).left(26)),
     );
 
-    // A chosen unlock file means the pending operation is the unlock; a full
-    // flash is not offered at all until that choice is cleared.
+    // Not offered while an unlock file is chosen (see `full_flash_allowed`).
     if state.full_flash_allowed() {
         col = col.push(
             radio(
@@ -1734,9 +1696,9 @@ fn view_operation(state: &State) -> Element<'_, Message> {
         col = col.push(
             container(
                 text(
-                    "Rewrites the bootloader, application software and tune, and patches the \
-                     bootloader into sample mode so the ECU keeps accepting modified software. \
-                     Use this to change software version or recover an ECU.",
+                    "Rewrites the bootloader, application software and tune, with the \
+                     bootloader patched into sample mode so modified software stays accepted. \
+                     Use to change software version or recover an ECU.",
                 )
                 .size(12),
             )
@@ -1744,8 +1706,7 @@ fn view_operation(state: &State) -> Element<'_, Message> {
         );
     }
 
-    // Relocking only means anything on a module whose bootloader we would
-    // otherwise patch.
+    // Relock only applies to modules with a patchable bootloader.
     if has_cboot {
         col = col.push(
             radio(
@@ -1759,9 +1720,9 @@ fn view_operation(state: &State) -> Element<'_, Message> {
         col = col.push(
             container(
                 text(
-                    "The same full flash, but the bootloader is written exactly as the file \
-                     has it — no sample-mode patch. The ECU goes back to rejecting modified \
-                     software, so use a complete, unmodified factory file.",
+                    "Full flash with the bootloader written unpatched (no sample mode). The \
+                     ECU rejects modified software again, so use a complete, unmodified \
+                     factory file.",
                 )
                 .size(12),
             )
@@ -1772,8 +1733,8 @@ fn view_operation(state: &State) -> Element<'_, Message> {
     if definitely_locked {
         col = col.push(callout(
             "This ECU is locked",
-            "Modified software will be rejected until the ECU is unlocked. Stock files will \
-             still flash normally.",
+            "Modified software is rejected until the ECU is unlocked. Stock files flash \
+             normally.",
         ));
     }
 
@@ -1815,15 +1776,15 @@ fn view_firmware(state: &State) -> Element<'_, Message> {
         }
         col = col.push(details);
 
-        // The ECU's own part number, when we read one, should match the file.
+        // The ECU part number, if read, should match the file's box code.
         if let (Some(bc), Some(cand)) = (&info.box_code, state.selected()) {
             if let Some(ecu_part) = cand.strings.spare_part_number.as_deref() {
                 if !ecu_part.trim().is_empty() && !ecu_part.trim().starts_with(bc) {
                     col = col.push(callout(
                         "This file may be for a different ECU",
                         format!(
-                            "The control module reports part number {}, but this file is for \
-                             box code {bc}. Check you have the right file before continuing.",
+                            "The control module reports part number {}; this file is for \
+                             box code {bc}. Check the file before continuing.",
                             ecu_part.trim()
                         ),
                     ));
@@ -1837,7 +1798,7 @@ fn view_firmware(state: &State) -> Element<'_, Message> {
 
 fn view_preflight(state: &State) -> Element<'_, Message> {
     if state.busy.is_some() {
-        return text("Correcting checksums and preparing blocks — this can take a moment…").into();
+        return text("Correcting checksums and preparing blocks…").into();
     }
 
     let mut col = column![].spacing(12);
@@ -1870,13 +1831,13 @@ fn view_preflight(state: &State) -> Element<'_, Message> {
             }
             col = col.push(sec);
         }
-        // Any operation that writes CAL should have been checked, because the
-        // power-class allow-list lives there.
+        // Any operation writing CAL should have been checked (the allow-list
+        // lives there).
         None if state.immo_check_applies_now() => {
             col = col.push(callout(
                 "The immobilizer check did not run",
                 "Either this module is not covered by the check, or the ECU did not answer. \
-                 You can continue — this is not itself a fault.",
+                 You can continue; this is not a fault by itself.",
             ));
         }
         None => {}
@@ -1885,9 +1846,8 @@ fn view_preflight(state: &State) -> Element<'_, Message> {
     if state.preflight_has_risk() {
         col = col.push(callout(
             "Read this before continuing",
-            "At least one check above is a warning. A full flash can leave an ECU that will \
-             not start, and some of those states can only be recovered with data that is not \
-             available over the diagnostic port.",
+            "At least one check above is a warning. Flashing can leave an ECU that will not \
+             start, and some of those states cannot be recovered over the diagnostic port.",
         ));
         col = col.push(
             iced::widget::checkbox(state.risk_acknowledged)
@@ -1929,10 +1889,10 @@ fn view_confirm(state: &State) -> Element<'_, Message> {
         col = col.push(Space::new().height(10));
         col = col.push(callout(
             "This will relock the ECU",
-            "The bootloader is written unpatched, so after this flash the ECU validates \
-             signatures again and will refuse modified software. If the application software \
-             or tune in this file is not the original signed factory content, the ECU will \
-             not run until a stock file is flashed back.",
+            "The bootloader is written unpatched; after this flash the ECU validates \
+             signatures and refuses modified software. If the application software or tune \
+             in this file is not signed factory content, the ECU will not run until a stock \
+             file is flashed.",
         ));
     }
 
@@ -1941,7 +1901,7 @@ fn view_confirm(state: &State) -> Element<'_, Message> {
         "Before you continue",
         "Keep the ignition on and the battery supported. Do not unplug the adapter or close \
          this window until the flash finishes. An interrupted flash usually leaves the ECU in \
-         the bootloader, where it can be re-flashed, but it will not run the engine until it is.",
+         the bootloader: it can be re-flashed, but will not run the engine until it is.",
     ));
 
     col.into()
@@ -1974,9 +1934,9 @@ fn view_done(state: &State) -> Element<'_, Message> {
         col = col.push(text("The flash did not complete.").size(16));
         col = col.push(callout(
             "What to do next",
-            "The ECU is most likely still in the bootloader, which means it can be flashed \
-             again. Fix the reported problem and retry the same operation before switching \
-             the ignition off.",
+            "The ECU is most likely still in the bootloader and can be flashed again. Fix \
+             the reported problem and retry the same operation before switching the \
+             ignition off.",
         ));
     }
 
@@ -1998,9 +1958,7 @@ fn view_done(state: &State) -> Element<'_, Message> {
     col.into()
 }
 
-/// A titled block of explanatory text.
-///
-/// Takes owned strings so callers can build a message with `format!` inline.
+/// Titled block of explanatory text. Takes owned strings for inline `format!`.
 fn callout<'a>(title: impl Into<String>, body: impl Into<String>) -> Element<'a, Message> {
     container(column![text(title.into()).size(14), text(body.into()).size(12)].spacing(3))
         .padding(10)

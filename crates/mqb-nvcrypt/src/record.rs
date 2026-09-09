@@ -1,28 +1,25 @@
-//! The immobilizer record carried by NVRAM channels 6, 7 and 8.
+//! Immobilizer record carried by NVRAM channels 6, 7 and 8.
 //!
-//! All three channels hold an identical copy for redundancy; the firmware votes
-//! between them. Each is a 104-byte FEE slot laid out as:
+//! All three channels hold an identical copy; the firmware votes between them.
+//! Each is a 104-byte FEE slot:
 //!
 //! ```text
 //! [0..13]    datStat     write counter + last authentication random
-//! [13..66]   datDat      the identity: noKeySecu, VIN, idxTun, noKeyMst, flags
+//! [13..66]   datDat      identity: noKeySecu, VIN, idxTun, noKeyMst, flags
 //! [66..83]   reserved    zero
 //! [83..100]  VIN copy    plaintext, read by CBOOT
 //! [100..104] padding     FEE slot fill
 //! ```
 //!
-//! Both sub-records end in a **CRC-16/CCITT-FALSE** over everything before it,
+//! Both sub-records end in a CRC-16/CCITT-FALSE over the preceding bytes,
 //! stored little-endian.
 //!
-//! # Why this keeps the raw bytes
-//!
-//! [`ImmoRecord`] stores `datStat` and `datDat` verbatim and edits them in
-//! place rather than decoding to fields and re-encoding. Two bytes make that
-//! necessary: `datDat[0x2C]` packs `bLock` and `bLimModEna` into nibbles whose
-//! cleared encoding is inconsistent across the firmware's own writers (a real
-//! ECU reads `0x05`, not the `0x50` the builder suggests), and `datDat[0x2E]`
-//! is unused with no documented value. Round-tripping raw bytes means editing
-//! the VIN cannot silently rewrite a flag.
+//! [`ImmoRecord`] keeps `datStat` and `datDat` verbatim and edits in place
+//! rather than decoding to fields and re-encoding. Reason: `datDat[0x2C]` packs
+//! `bLock` and `bLimModEna` into nibbles whose cleared encoding varies between
+//! firmware writers (a real ECU holds `0x05`, not the `0x50` the builder
+//! suggests), and `datDat[0x2E]` is unused with no documented value. Raw
+//! round-tripping keeps a VIN edit from rewriting a flag.
 
 use crate::crc::crc16_ccitt_false;
 
@@ -32,11 +29,11 @@ const DAT_DAT: usize = 13;
 pub const DAT_STAT_LEN: usize = 13;
 /// Length of the `datDat` sub-record.
 pub const DAT_DAT_LEN: usize = 53;
-/// The two sub-records together — the shortest usable record.
+/// Both sub-records; the shortest usable record.
 pub const MIN_RECORD_LEN: usize = DAT_STAT_LEN + DAT_DAT_LEN;
-/// A full channel payload, including the VIN copy and FEE padding.
+/// Full channel payload, including the VIN copy and FEE padding.
 pub const CHANNEL_RECORD_LEN: usize = 104;
-/// Where the plaintext VIN copy CBOOT reads lives in a full channel payload.
+/// Offset of the plaintext VIN copy CBOOT reads.
 const VIN_COPY: usize = 83;
 /// Length of a VIN.
 pub const VIN_LEN: usize = 17;
@@ -71,20 +68,19 @@ const FLAG_TRIG_FCT_DI: u8 = 0x10;
 
 /// `stStatFct` as stored in `datDat[0x24]`.
 ///
-/// The stored encoding is not the numeric state the rest of the ECU sees: the
-/// firmware maps these four values to 1/2/3/4, with `0xA5` reading as 3 only on
-/// a hardware-sample ECU and as 2 otherwise.
+/// The firmware maps the stored byte to numeric state 1/2/3/4; `0xA5` reads as
+/// 3 only on a hardware-sample ECU, else 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StStatFct {
-    /// `0x55` → 1: neutral, never adapted.
+    /// `0x55` -> 1: neutral, never adapted.
     NotAdapted,
-    /// `0xAA` → 2: adapted. The normal in-service value.
+    /// `0xAA` -> 2: adapted. Normal in-service value.
     Adapted,
-    /// `0xA5` → 3 on a hardware sample, otherwise 2.
+    /// `0xA5` -> 3 on a hardware sample, otherwise 2.
     AdaptedHwSample,
-    /// `0x5A` → 4: adaptation mode; the ECU learns `noKeyMst` from the master.
+    /// `0x5A` -> 4: adaptation mode; the ECU learns `noKeyMst` from the master.
     Adaptation,
-    /// Anything else. Decoded as 2, matching the firmware's fallback.
+    /// Anything else. Decoded as 2, the firmware fallback.
     Unrecognised(u8),
 }
 
@@ -111,7 +107,7 @@ impl StStatFct {
         }
     }
 
-    /// The numeric `ImoDat_stStatFct_VW` the rest of the ECU sees.
+    /// Numeric `ImoDat_stStatFct_VW` as seen by the rest of the ECU.
     pub fn numeric(self) -> u8 {
         match self {
             StStatFct::NotAdapted => 1,
@@ -128,7 +124,7 @@ impl StStatFct {
             StStatFct::NotAdapted => "neutral / not adapted",
             StStatFct::Adapted => "adapted",
             StStatFct::AdaptedHwSample => "adapted (hardware sample)",
-            StStatFct::Adaptation => "adaptation — learns noKeyMst from the master",
+            StStatFct::Adaptation => "adaptation (learns noKeyMst from the master)",
             StStatFct::Unrecognised(_) => "adapted (unrecognised encoding)",
         }
     }
@@ -160,14 +156,14 @@ pub enum RecordError {
     NonAsciiVin,
 }
 
-/// The identity fields the immobilizer protocol needs, lifted out of a record.
+/// Identity fields the immobilizer protocol needs, lifted out of a record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImmoSecrets {
-    /// The 16-byte AES-128 key everything in the immobilizer is keyed with.
+    /// 16-byte AES-128 key for the immobilizer protocol.
     pub no_key_secu: [u8; 16],
-    /// The master (cluster) PIN.
+    /// Master (cluster) PIN.
     pub no_key_mst: u16,
-    /// Tuning index / PClass — byte 4 of every authentication block.
+    /// Tuning index / PClass; byte 4 of every authentication block.
     pub idx_tun: u8,
     /// 17-character VIN.
     pub vin: String,
@@ -179,7 +175,7 @@ pub struct ImmoSecrets {
     pub b_lim_mod_ena: bool,
     pub b_lock: bool,
     pub b_inh_acs_mem: bool,
-    /// Which NVRAM channel this came from, when it came from a dump at all.
+    /// NVRAM channel of origin, when read from a dump.
     pub channel: Option<u8>,
 }
 
@@ -188,16 +184,16 @@ pub struct ImmoSecrets {
 pub struct ImmoRecord {
     dat_stat: [u8; DAT_STAT_LEN],
     dat_dat: [u8; DAT_DAT_LEN],
-    /// Everything past the two sub-records: the reserved zeroes, the VIN copy
-    /// and the FEE padding. Empty for a bare 66-byte record.
+    /// Everything past the two sub-records: reserved zeroes, VIN copy, FEE
+    /// padding. Empty for a bare 66-byte record.
     tail: Vec<u8>,
-    /// Which channel this was read from.
+    /// Channel this was read from.
     channel: Option<u8>,
 }
 
 impl ImmoRecord {
-    /// Decode a plaintext record. Anything past the two sub-records is kept
-    /// verbatim so it survives a re-encode.
+    /// Decode a plaintext record. Bytes past the two sub-records are kept
+    /// verbatim for re-encode.
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         if bytes.len() < MIN_RECORD_LEN {
             return Err(RecordError::TooShort { got: bytes.len() });
@@ -214,34 +210,30 @@ impl ImmoRecord {
         })
     }
 
-    /// Note which NVRAM channel this record came from.
+    /// Record the NVRAM channel of origin.
     pub fn with_channel(mut self, channel: u8) -> Self {
         self.channel = Some(channel);
         self
     }
 
-    /// The NVRAM channel this came from, if any.
+    /// NVRAM channel of origin, if any.
     pub fn channel(&self) -> Option<u8> {
         self.channel
     }
 
-    /// The `datStat` sub-record as stored, CRC included.
+    /// `datStat` as stored, CRC included.
     pub fn dat_stat_bytes(&self) -> &[u8; DAT_STAT_LEN] {
         &self.dat_stat
     }
 
-    /// The `datDat` sub-record as stored, CRC included.
-    ///
-    /// This is the identity itself, and the right thing to compare when
-    /// checking whether channels 6/7/8 hold the same record: the FEE padding
-    /// after it legitimately differs between the three copies.
+    /// `datDat` as stored, CRC included. Compare this, not whole payloads,
+    /// across channels 6/7/8: the FEE padding after it differs between copies.
     pub fn dat_dat_bytes(&self) -> &[u8; DAT_DAT_LEN] {
         &self.dat_dat
     }
 
-    /// Re-encode the record, refreshing both CCITT CRCs.
-    ///
-    /// The result is byte-identical to the input when nothing was changed.
+    /// Re-encode, refreshing both CCITT CRCs. Byte-identical to the input when
+    /// nothing changed.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MIN_RECORD_LEN + self.tail.len());
         let mut dat_stat = self.dat_stat;
@@ -270,19 +262,19 @@ impl ImmoRecord {
         self.dat_stat[DS_AUTH_PRE_VLD] == 0xAA
     }
 
-    /// The last authentication random the ECU saw.
+    /// Last authentication random the ECU saw.
     pub fn no_rnd_old(&self) -> [u8; 4] {
         let mut out = [0u8; 4];
         out.copy_from_slice(&self.dat_stat[DS_RND_OLD..DS_RND_OLD + 4]);
         out
     }
 
-    /// `datStat`'s write counter.
+    /// `datStat` write counter.
     pub fn ct_dat_stat(&self) -> u32 {
         u32::from_le_bytes(self.dat_stat[DS_CT..DS_CT + 4].try_into().unwrap())
     }
 
-    /// The stored `datStat` CRC.
+    /// Stored `datStat` CRC.
     pub fn dat_stat_crc(&self) -> u16 {
         u16::from_le_bytes([self.dat_stat[DS_CRC], self.dat_stat[DS_CRC + 1]])
     }
@@ -294,7 +286,7 @@ impl ImmoRecord {
 
     // ── datDat ────────────────────────────────────────────────────────────
 
-    /// The 16-byte AES key the whole immobilizer is keyed with.
+    /// 16-byte AES key for the immobilizer protocol.
     pub fn no_key_secu(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
         out.copy_from_slice(&self.dat_dat[DD_KEY_SECU..DD_KEY_SECU + 16]);
@@ -306,7 +298,7 @@ impl ImmoRecord {
         self.dat_dat[DD_KEY_SECU..DD_KEY_SECU + 16].copy_from_slice(&key);
     }
 
-    /// The VIN, as stored (latin-1, so any byte decodes).
+    /// VIN as stored (latin-1; any byte decodes).
     pub fn vin(&self) -> String {
         self.dat_dat[DD_VIN..DD_VIN + VIN_LEN]
             .iter()
@@ -314,7 +306,7 @@ impl ImmoRecord {
             .collect()
     }
 
-    /// Replace the VIN, updating the plaintext copy CBOOT reads as well.
+    /// Replace the VIN and the plaintext copy CBOOT reads.
     pub fn set_vin(&mut self, vin: &str) -> Result<(), RecordError> {
         let bytes = vin.as_bytes();
         if bytes.len() != VIN_LEN {
@@ -324,8 +316,8 @@ impl ImmoRecord {
             return Err(RecordError::NonAsciiVin);
         }
         self.dat_dat[DD_VIN..DD_VIN + VIN_LEN].copy_from_slice(bytes);
-        // The copy at [83..100] is what CBOOT reads; leaving it stale would
-        // make the boot loader and the application disagree about the car.
+        // Keep the CBOOT copy at [83..100] in sync, else boot loader and
+        // application disagree on the VIN.
         let copy_at = VIN_COPY - MIN_RECORD_LEN;
         if self.tail.len() >= copy_at + VIN_LEN {
             self.tail[copy_at..copy_at + VIN_LEN].copy_from_slice(bytes);
@@ -333,8 +325,7 @@ impl ImmoRecord {
         Ok(())
     }
 
-    /// The plaintext VIN copy CBOOT reads, when the record is long enough to
-    /// carry one.
+    /// Plaintext VIN copy CBOOT reads, when the record is long enough.
     pub fn vin_copy(&self) -> Option<String> {
         let copy_at = VIN_COPY - MIN_RECORD_LEN;
         (self.tail.len() >= copy_at + VIN_LEN).then(|| {
@@ -345,7 +336,7 @@ impl ImmoRecord {
         })
     }
 
-    /// Whether the VIN copy still agrees with the VIN itself.
+    /// Whether the VIN copy matches the VIN.
     pub fn vin_copy_ok(&self) -> Option<bool> {
         self.vin_copy().map(|copy| copy == self.vin())
     }
@@ -360,7 +351,7 @@ impl ImmoRecord {
         self.dat_dat[DD_CT_FAZIT] = value;
     }
 
-    /// `idxTun` / PClass — byte 4 of every authentication block.
+    /// `idxTun` / PClass; byte 4 of every authentication block.
     pub fn idx_tun(&self) -> u8 {
         self.dat_dat[DD_IDX_TUN]
     }
@@ -380,7 +371,7 @@ impl ImmoRecord {
         self.dat_dat[DD_ST_STAT_FCT] = value.raw();
     }
 
-    /// The master (cluster) PIN, stored big-endian.
+    /// Master (cluster) PIN, stored big-endian.
     pub fn no_key_mst(&self) -> u16 {
         u16::from_be_bytes([self.dat_dat[DD_KEY_MST], self.dat_dat[DD_KEY_MST + 1]])
     }
@@ -410,26 +401,25 @@ impl ImmoRecord {
         self.dat_dat[DD_CNT_ACC_WRG]
     }
 
-    /// `bInhAcsMem` — the interlock on UDS `0x23` and CCP.
+    /// `bInhAcsMem`, the interlock on UDS `0x23` and CCP.
     ///
-    /// Decoded **fail-closed**, matching the firmware: only the explicit
-    /// `0x5A` reads as false, so an unexpected byte is reported as inhibited
-    /// rather than silently as open.
+    /// Fail-closed like the firmware: only `0x5A` reads as false; any other
+    /// byte reads as inhibited.
     pub fn b_inh_acs_mem(&self) -> bool {
         self.dat_dat[DD_INH_ACS_MEM] != 0x5A
     }
 
-    /// `bLock` — the low nibble of `datDat[0x2C]`.
+    /// `bLock`, low nibble of `datDat[0x2C]`.
     pub fn b_lock(&self) -> bool {
         self.dat_dat[DD_LOCK_LIM] & 0x0F == 0x0A
     }
 
-    /// `bLimModEna` — the high nibble of `datDat[0x2C]`.
+    /// `bLimModEna`, high nibble of `datDat[0x2C]`.
     pub fn b_lim_mod_ena(&self) -> bool {
         self.dat_dat[DD_LOCK_LIM] & 0xF0 == 0xA0
     }
 
-    /// Set `bLimModEna`, leaving the `bLock` nibble beside it alone.
+    /// Set `bLimModEna`; the `bLock` nibble is preserved.
     pub fn set_b_lim_mod_ena(&mut self, on: bool) {
         let low = self.dat_dat[DD_LOCK_LIM] & 0x0F;
         self.dat_dat[DD_LOCK_LIM] = if on { 0xA0 } else { 0x00 } | low;
@@ -447,25 +437,24 @@ impl ImmoRecord {
         self.dat_dat[DD_FLAGS] & FLAG_TRIG_FCT_DI != 0
     }
 
-    /// `datDat`'s write counter.
+    /// `datDat` write counter.
     pub fn ct_dat_dat(&self) -> u32 {
         u32::from_le_bytes(self.dat_dat[DD_CT..DD_CT + 4].try_into().unwrap())
     }
 
-    /// The stored `datDat` CRC.
+    /// Stored `datDat` CRC.
     pub fn dat_dat_crc(&self) -> u16 {
         u16::from_le_bytes([self.dat_dat[DD_CRC], self.dat_dat[DD_CRC + 1]])
     }
 
-    /// Whether the stored `datDat` CRC matches its contents.
-    ///
-    /// This is the definitive test that a channel decrypted correctly: it
-    /// covers every identity field, so a wrong Device ID cannot pass it.
+    /// Whether the stored `datDat` CRC matches its contents. Covers every
+    /// identity field, so it is the test that decryption used the right
+    /// Device ID.
     pub fn dat_dat_crc_ok(&self) -> bool {
         crc16_ccitt_false(&self.dat_dat[..DD_CRC]) == self.dat_dat_crc()
     }
 
-    /// The identity fields the protocol layer needs.
+    /// Identity fields for the protocol layer.
     pub fn secrets(&self) -> ImmoSecrets {
         ImmoSecrets {
             no_key_secu: self.no_key_secu(),
@@ -489,8 +478,7 @@ impl ImmoRecord {
 mod tests {
     use super::*;
 
-    /// The reference record from NVCRYPT.md, whose fields and both CRCs are
-    /// published alongside it.
+    /// Reference record from NVCRYPT.md, with published fields and CRCs.
     fn reference() -> Vec<u8> {
         let mut hex = String::from(
             "AAC985528F0000D43A0000F88B005967F8FBF7AF634F17CF7865F18324C3\
@@ -527,8 +515,7 @@ mod tests {
         assert_eq!(rec.vin_copy_ok(), Some(true));
     }
 
-    /// Re-encoding an untouched record must be byte-identical. This is what
-    /// makes a dump editor safe: fields nobody edited cannot drift.
+    /// Re-encoding an untouched record is byte-identical.
     #[test]
     fn encode_round_trips_byte_for_byte() {
         let original = reference();
@@ -536,8 +523,8 @@ mod tests {
         assert_eq!(rec.encode(), original);
     }
 
-    /// Changing the VIN updates the CBOOT copy too, and refreshes only the
-    /// datDat CRC — datStat is untouched, so its CRC must not move.
+    /// Changing the VIN updates the CBOOT copy and the datDat CRC only; the
+    /// datStat CRC must not move.
     #[test]
     fn setting_the_vin_updates_the_copy_and_the_crc() {
         let mut rec = ImmoRecord::decode(&reference()).unwrap();
@@ -558,13 +545,12 @@ mod tests {
             "editing datDat must not touch datStat"
         );
 
-        // The identity really changed, so the datDat CRC must have moved too.
+        // datDat CRC changed.
         let original = ImmoRecord::decode(&reference()).unwrap();
         assert_ne!(reread.dat_dat_crc(), original.dat_dat_crc());
     }
 
-    /// A VIN of the wrong length or with non-printable bytes is refused rather
-    /// than truncated into the record.
+    /// Wrong-length or non-printable VIN is refused.
     #[test]
     fn rejects_a_malformed_vin() {
         let mut rec = ImmoRecord::decode(&reference()).unwrap();
@@ -579,7 +565,7 @@ mod tests {
         assert_eq!(rec.vin(), "1VWAT7A31FC022915", "the record is unchanged");
     }
 
-    /// Editing one flag must not disturb the other nibble of the same byte.
+    /// Editing one nibble must not disturb the other.
     #[test]
     fn lim_mod_ena_leaves_the_lock_nibble_alone() {
         let mut rec = ImmoRecord::decode(&reference()).unwrap();
@@ -595,8 +581,7 @@ mod tests {
         assert!(!rec.b_lock());
     }
 
-    /// `bInhAcsMem` reads fail-closed: only the explicit `0x5A` is "not
-    /// inhibited", so an unexpected byte never reads as open access.
+    /// `bInhAcsMem` is fail-closed: only `0x5A` reads as not inhibited.
     #[test]
     fn inh_acs_mem_is_fail_closed() {
         let mut bytes = reference();
@@ -613,7 +598,7 @@ mod tests {
         );
     }
 
-    /// A bare 66-byte record has no VIN copy, and must not pretend otherwise.
+    /// A bare 66-byte record has no VIN copy.
     #[test]
     fn bare_record_has_no_vin_copy() {
         let rec = ImmoRecord::decode(&reference()[..MIN_RECORD_LEN]).unwrap();
@@ -631,8 +616,7 @@ mod tests {
         );
     }
 
-    /// A wrong Device ID produces garbage, and the datDat CRC is what catches
-    /// it — the reason it is the decryption test rather than a heuristic.
+    /// The datDat CRC catches a corrupted (or wrongly decrypted) record.
     #[test]
     fn crc_rejects_a_corrupted_record() {
         let mut bytes = reference();

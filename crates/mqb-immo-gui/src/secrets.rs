@@ -1,20 +1,14 @@
-//! Where an ECU's immobilizer secrets come from.
+//! Sources of an ECU's immobilizer secrets.
 //!
-//! Every write in this tool is keyed with `noKeySecu`, and there are three
-//! places it can be found. All of them are offered because a bench often has
-//! only one:
+//! Every write is keyed with `noKeySecu`. Three sources:
 //!
-//! * a **DFlash dump** plus that ECU's 12-byte Device ID — the normal case. The
-//!   Device ID can be typed, or read out of a program-flash dump of the same
-//!   ECU, which is easier to come by than a JTAG session.
-//! * a **plaintext record** in hex (`datStat` + `datDat`, 66 bytes or more),
-//!   already decrypted, so no Device ID is involved.
-//! * **manual entry** of the individual fields, for a record reconstructed by
-//!   hand.
+//! * DFlash dump plus the ECU's 12-byte Device ID (typed, or extracted from a
+//!   program-flash dump of the same ECU).
+//! * Plaintext record hex (`datStat` + `datDat`, 66 bytes or more); no Device ID needed.
+//! * Manual entry of the individual fields.
 //!
-//! Whichever is used, the result is an [`ImmoSecrets`] — plus the
-//! [`ImmoRecord`] and [`Dump`] behind it where the source carries them, so the
-//! DFlash editor can work on the same data.
+//! Each resolves to an [`ImmoSecrets`], plus the [`ImmoRecord`] and [`Dump`]
+//! where the source carries them, for the DFlash editor.
 
 use std::path::PathBuf;
 
@@ -23,14 +17,14 @@ use mqb_nvcrypt::{
     DEVICE_ID_ADDR, DEVICE_ID_LEN, FLASH_BASE,
 };
 
-/// Which of the three ways of supplying secrets is selected.
+/// Selected secrets source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
-    /// A DFlash image, decrypted with the ECU's Device ID.
+    /// DFlash image decrypted with the Device ID.
     Dump,
-    /// A plaintext `datStat` + `datDat` record as hex.
+    /// Plaintext `datStat` + `datDat` record as hex.
     Record,
-    /// The individual fields, typed in.
+    /// Fields typed in.
     Manual,
 }
 
@@ -46,7 +40,7 @@ impl SourceKind {
     }
 }
 
-/// The fields of a hand-entered record.
+/// Hand-entered record fields.
 #[derive(Debug, Clone, Default)]
 pub struct ManualFields {
     pub no_key_secu: String,
@@ -56,7 +50,7 @@ pub struct ManualFields {
     pub ct_dat_bas_fazit: String,
 }
 
-/// One ECU's secrets, and everything needed to work out what they are.
+/// One ECU's secrets source, inputs and resolved outputs.
 #[derive(Debug, Clone, Default)]
 pub struct KeySource {
     pub kind_index: usize,
@@ -66,19 +60,19 @@ pub struct KeySource {
     pub record_hex: String,
     pub manual: ManualFields,
 
-    /// The parsed DFlash image, when one is loaded.
+    /// Parsed DFlash image, if loaded.
     pub dump: Option<Dump>,
-    /// The Hitag2 keys derived from the Device ID.
+    /// Hitag2 keys derived from the Device ID.
     pub keys: Option<Hitag2Keys>,
-    /// The immobilizer record, when the source carries a whole one.
+    /// Immobilizer record, if the source carries one.
     pub record: Option<ImmoRecord>,
-    /// The identity fields, once they resolve.
+    /// Resolved identity fields.
     pub secrets: Option<ImmoSecrets>,
-    /// Which of channels 6/7/8 held a readable record, and whether they agree.
+    /// Which of channels 6/7/8 decrypted, and whether they agree.
     pub survey: Option<ImmoChannelSurvey>,
-    /// Why the source does not resolve, if it does not.
+    /// Why the source does not resolve.
     pub error: Option<String>,
-    /// A one-line note about what was loaded.
+    /// One-line note about what was loaded.
     pub note: Option<String>,
 }
 
@@ -97,11 +91,11 @@ impl KeySource {
         self.secrets.is_some()
     }
 
-    /// Load the Device ID out of a program-flash dump.
+    /// Load the Device ID from a program-flash dump.
     ///
-    /// A full flash read is enough to decrypt that ECU's DFlash — the ID sits
-    /// in the OTP area, and the extractor anchors on the SHA-256 constant table
-    /// beside it so a wrong dump is refused rather than yielding a wrong key.
+    /// The ID sits in the OTP area; the extractor anchors on the adjacent
+    /// SHA-256 constant table, so a wrong dump is refused rather than yielding
+    /// a wrong key.
     pub fn load_device_id_from_pflash(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
             Ok(bytes) => match extract_device_id(&bytes, FLASH_BASE, DEVICE_ID_ADDR) {
@@ -116,13 +110,13 @@ impl KeySource {
                     self.error = Some(e.to_string());
                 }
             },
-            Err(e) => self.error = Some(format!("could not read the program-flash dump: {e}")),
+            Err(e) => self.error = Some(format!("could not read program-flash dump: {e}")),
         }
         self.resolve();
     }
 
-    /// Load and parse a DFlash image. Decryption happens in [`Self::resolve`],
-    /// because it also needs the Device ID.
+    /// Load and parse a DFlash image. Decryption happens in [`Self::resolve`]
+    /// (needs the Device ID).
     pub fn load_dump(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -143,16 +137,15 @@ impl KeySource {
             }
             Err(e) => {
                 self.dump = None;
-                self.error = Some(format!("could not read the DFlash dump: {e}"));
+                self.error = Some(format!("could not read DFlash dump: {e}"));
             }
         }
         self.resolve();
     }
 
-    /// Work out the secrets from whichever source is selected.
+    /// Resolve secrets from the selected source.
     ///
-    /// Clears the previous result first, so a source that stops resolving never
-    /// leaves stale keys behind for a write to pick up.
+    /// Clears the previous result first so stale keys cannot reach a write.
     pub fn resolve(&mut self) {
         self.secrets = None;
         self.record = None;
@@ -191,12 +184,11 @@ impl KeySource {
         let valid = survey.valid_channels();
 
         if valid.is_empty() {
-            // The datDat CRC covers every identity field, so failing it means
-            // the decryption is wrong — almost always the wrong Device ID.
+            // datDat CRC covers every identity field; a failure means wrong
+            // decryption, almost always a wrong Device ID.
             self.error = Some(
-                "no immobilizer channel decrypted: none of channels 6, 7 or 8 produced a record \
-                 whose datDat CRC holds. That normally means the Device ID does not belong to \
-                 this dump."
+                "no immobilizer channel decrypted: channels 6, 7 and 8 all fail the datDat CRC. \
+                 The Device ID probably does not belong to this dump."
                     .into(),
             );
             self.keys = Some(keys);
@@ -214,7 +206,7 @@ impl KeySource {
                 .join(", ")
         );
         if !survey.copies_agree() {
-            note.push_str(" — but the copies disagree, so the firmware would have to vote");
+            note.push_str("; copies disagree, firmware would vote");
         }
         self.note = Some(note);
         self.error = None;
@@ -236,17 +228,15 @@ impl KeySource {
             Ok(record) => {
                 if !record.dat_dat_crc_ok() {
                     self.error = Some(
-                        "the record's datDat CRC-16 does not hold — it is not a valid \
-                         plaintext immobilizer record."
-                            .into(),
+                        "datDat CRC-16 fails; not a valid plaintext immobilizer record.".into(),
                     );
                     return;
                 }
                 let mut note = format!("record for VIN {}", record.vin());
                 if !record.dat_stat_crc_ok() {
-                    // Not fatal: nothing here reads datStat. On a hand-entered
-                    // record it usually means a typo datDat's CRC did not cover.
-                    note.push_str(" (datStat CRC-16 failed; datDat is intact)");
+                    // Not fatal: nothing here reads datStat. Usually a typo
+                    // outside the datDat CRC.
+                    note.push_str(" (datStat CRC-16 failed; datDat intact)");
                 }
                 self.note = Some(note);
                 self.error = None;
@@ -304,8 +294,7 @@ impl KeySource {
         no_key_secu.copy_from_slice(&key);
         self.error = None;
         self.note = Some("entered by hand".into());
-        // Hand-entered fields carry no flags: a record is not being
-        // reconstructed here, only the identity a download needs.
+        // Manual entry carries only the identity a download needs; flags are clear.
         self.secrets = Some(ImmoSecrets {
             no_key_secu,
             no_key_mst,
@@ -326,7 +315,7 @@ impl KeySource {
 
 // ── Small parsers ─────────────────────────────────────────────────────────────
 
-/// Parse hex, ignoring whitespace and any `0x` prefix.
+/// Parse hex, ignoring whitespace, `:`/`_` separators and a `0x` prefix.
 pub fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
     let cleaned: String = input
         .trim()
@@ -339,7 +328,7 @@ pub fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
         return Err("nothing entered".into());
     }
     if !cleaned.len().is_multiple_of(2) {
-        return Err("an odd number of hex digits".into());
+        return Err("odd number of hex digits".into());
     }
     (0..cleaned.len())
         .step_by(2)
@@ -350,7 +339,7 @@ pub fn parse_hex(input: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// Parse a byte written as hex, with or without an `0x` prefix.
+/// Parse one hex byte.
 pub fn parse_u8(input: &str) -> Result<u8, String> {
     let bytes = parse_hex(input)?;
     match bytes[..] {
@@ -359,7 +348,7 @@ pub fn parse_u8(input: &str) -> Result<u8, String> {
     }
 }
 
-/// Parse a 16-bit value written as hex.
+/// Parse a hex u16 (one or two bytes, big-endian).
 pub fn parse_u16(input: &str) -> Result<u16, String> {
     let bytes = parse_hex(input)?;
     match bytes[..] {
@@ -374,7 +363,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Upper-case hex, space separated — for reading a value off the screen.
+/// Upper-case hex, space separated.
 pub fn hex_spaced(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -406,8 +395,8 @@ mod tests {
         assert_eq!(parse_u16("bb").unwrap(), 0x00BB);
     }
 
-    /// A source that stops resolving must not leave the previous ECU's keys
-    /// behind — a stale `noKeySecu` would be encrypted into the next download.
+    /// A source that stops resolving must drop the previous keys; a stale
+    /// `noKeySecu` would be encrypted into the next download.
     #[test]
     fn resolving_clears_a_previous_result() {
         let mut source = KeySource {
@@ -449,8 +438,7 @@ mod tests {
         assert!(source.error.as_ref().unwrap().contains("17 characters"));
     }
 
-    /// A plaintext record needs no Device ID, and a bad one is refused on its
-    /// own CRC rather than being accepted as an identity.
+    /// A plaintext record needs no Device ID; a bad one is refused on its CRC.
     #[test]
     fn a_record_source_validates_its_own_crc() {
         let good = "AAC985528F0000D43A0000F88B005967F8FBF7AF634F17CF7865F18324C3\

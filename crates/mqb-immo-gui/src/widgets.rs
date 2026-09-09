@@ -13,7 +13,7 @@ pub fn heading<'a>(title: &'a str) -> Element<'a, Message> {
     text(title).size(16).into()
 }
 
-/// Explanatory prose under a heading.
+/// Muted explanatory text.
 pub fn blurb(body: &str) -> Element<'_, Message> {
     text(body)
         .size(12)
@@ -23,7 +23,7 @@ pub fn blurb(body: &str) -> Element<'_, Message> {
         .into()
 }
 
-/// A labelled value, monospaced so hex lines up.
+/// A labelled monospaced value.
 pub fn field<'a>(label: &'a str, value: impl Into<String>) -> Element<'a, Message> {
     row![
         text(label)
@@ -38,7 +38,7 @@ pub fn field<'a>(label: &'a str, value: impl Into<String>) -> Element<'a, Messag
     .into()
 }
 
-/// A line of prose in one of the severity colours.
+/// A line of text in a severity colour.
 pub fn coloured<'a>(
     body: impl Into<String>,
     pick: fn(&iced::Theme) -> iced::Color,
@@ -64,7 +64,7 @@ pub fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Messag
         .into()
 }
 
-/// Vertical breathing room.
+/// Vertical spacer.
 pub fn gap<'a>(height: f32) -> Element<'a, Message> {
     Space::new().height(height).into()
 }

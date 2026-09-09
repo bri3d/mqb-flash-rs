@@ -1,6 +1,4 @@
-//! The shared "where do this ECU's secrets come from" panel.
-//!
-//! Used by three tabs, so it is one widget rather than three near-copies.
+//! Shared secrets-source panel, used by three tabs.
 
 use iced::widget::{button, column, row, text, text_input, Column, Space};
 use iced::{Alignment, Element, Length};
@@ -109,7 +107,7 @@ fn dump_inputs(state: &State, which: Which) -> Element<'_, Message> {
                 color: Some(theme::muted(t)),
             }),
         coloured(
-            "The Device ID keys the encrypted NVRAM channels, so a dump alone is not enough. A \
+            "The Device ID keys the encrypted NVRAM channels; a dump alone is not enough. A \
              bank-0 program-flash read of the same ECU contains a copy.",
             theme::muted,
         ),
@@ -122,7 +120,7 @@ fn record_inputs(state: &State, which: Which) -> Element<'_, Message> {
     let source = state.source(which);
     column![
         text_input(
-            "datStat + datDat as hex — 66 bytes or more",
+            "datStat + datDat as hex, 66 bytes or more",
             &source.record_hex
         )
         .on_input(move |v| Message::RecordHexChanged(which, v))
@@ -130,8 +128,8 @@ fn record_inputs(state: &State, which: Which) -> Element<'_, Message> {
         .size(12)
         .font(MONO),
         coloured(
-            "An already-decrypted record needs no Device ID. Its datDat CRC-16 is checked, so a \
-             mistyped record is refused rather than used.",
+            "A decrypted record needs no Device ID. Its datDat CRC-16 is checked; a mistyped \
+             record is refused.",
             theme::muted,
         ),
     ]
@@ -187,7 +185,7 @@ fn manual_inputs(state: &State, which: Which) -> Element<'_, Message> {
         ),
         Space::new().height(2.0),
         coloured(
-            "Hand-entered fields carry no record flags — bAuthMute, bVldChkDi, bTrigFctDi and \
+            "Manual entry carries no record flags: bAuthMute, bVldChkDi, bTrigFctDi and \
              bLimModEna are written clear. Use a dump or a record if those matter.",
             theme::warning,
         ),

@@ -1,22 +1,14 @@
 //! Opening an [`Interface`] as a long-lived raw CAN adapter.
 //!
-//! The flashing paths in `mqb-flash-uds` each open an interface, run one
-//! operation and close it again. Some tools need the opposite: a connection
-//! that stays up while several things share it. The immobilizer tool is the
-//! clearest case — it polls UDS status DIDs *and* answers authentication frames
-//! on CAN `0x010`/`0x011` at the same time, over one bus.
+//! Flash paths in `mqb-flash-uds` open an interface per operation. Tools that
+//! share one connection between several users (the immobilizer tool polls UDS
+//! DIDs and answers authentication frames on CAN `0x010`/`0x011` over one bus)
+//! use this instead. [`AsyncCanAdapter`] fans received frames out over a
+//! broadcast channel, so an `IsoTPAdapter` and a raw `recv_filter` stream can
+//! read the same adapter concurrently.
 //!
-//! That works because [`AsyncCanAdapter`] fans received frames out over a
-//! broadcast channel: an `IsoTPAdapter` and a raw `recv_filter` stream can read
-//! the same adapter concurrently without stealing frames from each other.
-//!
-//! # Why `j2534-isotp` is not here
-//!
-//! [`Interface::J2534`] with `native_isotp` opens an ISO 15765 channel, where
-//! the adapter firmware owns the framing and only complete PDUs come back.
-//! There are no raw CAN frames to see, so it cannot carry the authentication
-//! protocol. [`open_can_adapter`] refuses it with an error that says so rather
-//! than silently producing a connection that can never hear the ECU.
+//! `j2534-isotp` (ISO 15765 channel) and DoIP return only complete PDUs, with
+//! no raw CAN frames; [`open_can_adapter`] refuses them with an error.
 
 use std::path::Path;
 
@@ -34,7 +26,7 @@ pub enum OpenError {
     /// This interface cannot provide raw CAN frames.
     #[error(
         "'{interface}' is a hardware ISO 15765 channel: the adapter firmware owns the framing, \
-         so no raw CAN frames are visible. {needed_for} needs raw CAN — use 'j2534' (software \
+         so no raw CAN frames are visible. {needed_for} needs raw CAN; use 'j2534' (software \
          ISO-TP) instead of 'j2534-isotp'."
     )]
     NoRawCan {
@@ -59,13 +51,12 @@ pub enum OpenError {
 
 /// Open an interface as a raw CAN adapter that stays up until it is dropped.
 ///
-/// `needed_for` names the caller in the error a hardware-ISO-TP interface
-/// produces, e.g. `"immobilizer master emulation"`.
+/// `needed_for` names the caller in the refusal error, e.g.
+/// `"immobilizer master emulation"`.
 ///
-/// Dropping the returned adapter closes the device. For J2534 that teardown
-/// joins DLL threads and can block, so drop it on a blocking thread
-/// (`tokio::task::spawn_blocking(move || drop(adapter))`) rather than on an
-/// async executor.
+/// Dropping the adapter closes the device. J2534 teardown joins DLL threads
+/// and blocks, so drop it via `tokio::task::spawn_blocking`, not on the async
+/// executor.
 pub fn open_can_adapter(
     interface: &Interface,
     needed_for: &'static str,
@@ -94,10 +85,9 @@ pub fn open_can_adapter(
     }
 }
 
-/// Whether this interface can carry raw CAN frames at all.
+/// Whether this interface can carry raw CAN frames.
 ///
-/// Lets a UI grey out master emulation before the user tries it, rather than
-/// failing at connect time.
+/// Lets a UI disable master emulation up front instead of failing at connect.
 pub fn supports_raw_can(interface: &Interface) -> bool {
     !matches!(
         interface,
@@ -220,7 +210,7 @@ mod tests {
         }
     }
 
-    /// A missing fixture must be a clean error naming the path, not a panic.
+    /// A missing fixture is an error naming the path, not a panic.
     #[test]
     fn a_missing_fixture_reports_its_path() {
         let iface = Interface::Fake("definitely-not-here.can".into());

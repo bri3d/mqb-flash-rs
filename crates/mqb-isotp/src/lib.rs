@@ -1,7 +1,5 @@
-//! ISO-TP (ISO 15765-2) CAN frame codec.
-//!
-//! Provides frame fragmentation and multi-frame reassembly helpers used by
-//! CAN adapter implementations.
+//! ISO-TP (ISO 15765-2) CAN frame codec: fragmentation and multi-frame
+//! reassembly for CAN adapter implementations.
 
 use automotive::can::{Frame, Identifier};
 
@@ -9,8 +7,8 @@ use automotive::can::{Frame, Identifier};
 
 /// Fragment a UDS PDU into ISO-TP CAN frames addressed to `id`.
 ///
-/// Single Frame (≤7 bytes): `[0x0N, data...]`
-/// First Frame + Consecutive Frames (>7 bytes).
+/// ≤7 bytes: one Single Frame `[0x0N, data...]`. Otherwise First Frame
+/// `[0x1H, 0xLL, data[0..6]]` plus Consecutive Frames `[0x2N, data...]`.
 /// All frames are zero-padded to 8 bytes.
 pub fn fragment(uds: &[u8], id: u32) -> Vec<Frame> {
     let mut frames = Vec::new();
@@ -56,10 +54,8 @@ pub fn fragment(uds: &[u8], id: u32) -> Vec<Frame> {
 
 // ── Reassembly ────────────────────────────────────────────────────────────────
 
-/// ISO-TP multi-frame reassembler.
-///
-/// Accumulates payload bytes from First Frame and Consecutive Frame CAN
-/// frames until the complete UDS PDU has been received.
+/// ISO-TP multi-frame reassembler: accumulates First Frame and Consecutive
+/// Frame payloads until the full UDS PDU is present.
 pub struct Reassembler {
     buf: Vec<u8>,
     total_len: usize,
@@ -74,19 +70,14 @@ impl Reassembler {
         }
     }
 
-    /// Append payload bytes carried by a First Frame.
-    ///
-    /// The caller should pass the frame bytes *after* the 2-byte FF header
-    /// (i.e. `&frame_data[2..]`).
+    /// Append First Frame payload: the bytes after the 2-byte FF header
+    /// (`&frame_data[2..]`).
     pub fn push_first_frame(&mut self, payload: &[u8]) {
         self.buf.extend_from_slice(payload);
     }
 
-    /// Append payload bytes carried by a Consecutive Frame.
-    ///
-    /// The caller should pass the frame bytes *after* the SN byte
-    /// (i.e. `&frame_data[1..]`).  Only as many bytes as needed to reach
-    /// `total_len` are accepted; excess bytes are silently ignored.
+    /// Append Consecutive Frame payload: the bytes after the SN byte
+    /// (`&frame_data[1..]`). Bytes beyond `total_len` are ignored.
     pub fn push_consecutive_frame(&mut self, payload: &[u8]) {
         let remaining = self.total_len.saturating_sub(self.buf.len());
         if remaining == 0 {

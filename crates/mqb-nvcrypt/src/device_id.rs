@@ -1,55 +1,51 @@
-//! Recovering the 12-byte Tricore Device ID from a program-flash dump.
+//! Recover the 12-byte Tricore Device ID from a program-flash dump.
 //!
-//! The Device ID keys every encrypted NVRAM channel ([`crate::hitag2`]). It is
-//! readable over JTAG, but a bank-0 PMEM dump of the same ECU already contains
-//! a copy at `0x80014200`, in the OTP area between SBOOT and CBOOT — so a full
-//! flash read is enough to decrypt that ECU's DFlash, with no live ECU or GDB
-//! session involved.
+//! The Device ID keys every encrypted NVRAM channel ([`crate::hitag2`]). A
+//! bank-0 PMEM dump holds a copy at `0x80014200`, in the OTP area between
+//! SBOOT and CBOOT, so a full flash read suffices to decrypt that ECU's DFlash.
 //!
-//! The word order is the order the boot code stages it to `0xD0000000`, which
-//! is the order [`crate::hitag2::derive_key`] and [`crate::hitag2::derive_iv`]
-//! consume.
+//! Byte order is the order the boot code stages it to `0xD0000000`, which is
+//! what [`crate::hitag2::derive_key`] and [`crate::hitag2::derive_iv`] consume.
 
 use mqb_bytes::read_u32_le;
 
 /// Default base address of a bank-0 program-flash image.
 pub const FLASH_BASE: u32 = 0x8000_0000;
 
-/// Where the Device ID copy lives in the OTP area.
+/// Address of the Device ID copy in the OTP area.
 pub const DEVICE_ID_ADDR: u32 = 0x8001_4200;
 
 /// Length of the Device ID.
 pub const DEVICE_ID_LEN: usize = 12;
 
-/// The SHA-256 round-constant table, also in the OTP area. Used as an anchor:
-/// if these two words are where they should be, the image really is a bank-0
-/// dump at the assumed base.
+/// SHA-256 round-constant table in the OTP area. Anchor: if its first two
+/// words are here, the image is a bank-0 dump at the assumed base.
 const OTP_SHA256_K_ADDR: u32 = 0x8001_4308;
 
-/// Why a Device ID could not be read out of a flash image.
+/// Why a Device ID could not be read from a flash image.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeviceIdError {
-    /// The SHA-256 constant table is not at the expected address, so this is
-    /// not a bank-0 image at the assumed base.
+    /// SHA-256 constant table not at the expected address: not a bank-0 image
+    /// at the assumed base.
     #[error(
-        "no OTP signature at base 0x{base:08X}: this is not a bank-0 program-flash dump, \
-         or the base address is wrong (a DFlash or bank-1 dump will fail this way)"
+        "no OTP signature at base 0x{base:08X}: not a bank-0 program-flash dump, \
+         or wrong base address (DFlash and bank-1 dumps fail this way)"
     )]
     NoOtpSignature { base: u32 },
 
-    /// The image is too short to contain the Device ID at the given address.
-    #[error("flash image is too short to hold a Device ID at 0x{addr:08X}")]
+    /// Image too short to contain the Device ID at the given address.
+    #[error("flash image too short to hold a Device ID at 0x{addr:08X}")]
     TooShort { addr: u32 },
 
-    /// The slot is all `0x00` or all `0xFF` — it was never programmed.
-    #[error("the Device ID slot at 0x{addr:08X} is blank; it was never programmed")]
+    /// Slot is all `0x00` or all `0xFF`: never programmed.
+    #[error("Device ID slot at 0x{addr:08X} is blank (never programmed)")]
     Blank { addr: u32 },
 }
 
-/// Pull the 12-byte Device ID out of a program-flash dump.
+/// Read the 12-byte Device ID from a program-flash dump.
 ///
-/// `base` is the address the image starts at and `addr` the Device ID address;
-/// both default to [`FLASH_BASE`] / [`DEVICE_ID_ADDR`] for a normal bank-0 read.
+/// `base` is the image start address, `addr` the Device ID address; normally
+/// [`FLASH_BASE`] / [`DEVICE_ID_ADDR`].
 pub fn extract_device_id(
     flash: &[u8],
     base: u32,
@@ -60,7 +56,7 @@ pub fn extract_device_id(
         (off + 4 <= flash.len()).then(|| read_u32_le(flash, off))
     };
 
-    // Anchor on the SHA-256 round constants before trusting anything else here.
+    // Check the SHA-256 anchor first.
     if word(OTP_SHA256_K_ADDR) != Some(0x428A_2F98)
         || word(OTP_SHA256_K_ADDR + 4) != Some(0x7137_4491)
     {
@@ -86,7 +82,7 @@ pub fn extract_device_id(
 mod tests {
     use super::*;
 
-    /// Build a synthetic image with the OTP anchor and a Device ID in place.
+    /// Synthetic image with the OTP anchor and a Device ID in place.
     fn image(id: [u8; DEVICE_ID_LEN]) -> Vec<u8> {
         let mut flash = vec![0u8; 0x20000];
         let k = (OTP_SHA256_K_ADDR - FLASH_BASE) as usize;
@@ -108,8 +104,7 @@ mod tests {
         );
     }
 
-    /// A DFlash dump, or the wrong base, must be refused rather than producing
-    /// a confident wrong key.
+    /// A DFlash dump or wrong base is refused rather than yielding a wrong key.
     #[test]
     fn refuses_an_image_without_the_otp_anchor() {
         let flash = vec![0u8; 0x20000];
@@ -134,8 +129,8 @@ mod tests {
     fn refuses_a_truncated_image() {
         let mut flash = image([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         flash.truncate((DEVICE_ID_ADDR - FLASH_BASE) as usize + 4);
-        // The anchor sits past the truncation point, so this reports as a
-        // missing signature rather than a short read — either way, refused.
+        // The anchor is past the truncation point, so this reports a missing
+        // signature rather than a short read. Either way it is refused.
         assert!(extract_device_id(&flash, FLASH_BASE, DEVICE_ID_ADDR).is_err());
     }
 }

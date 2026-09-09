@@ -1,31 +1,21 @@
-//! Immobilizer state: decoding the status DIDs, and the pre-flight rules.
-//! Immobilizer state: decoding the status DIDs, and the pre-flight rules.
+//! Immobilizer state: status DID decoding and pre-flight rules.
 //!
-//! If the ECU is left in a non-starting immobilizer state the car will crank
-//! but not run, and for several of those states there is no diagnostic way
-//! back. This module turns the raw status DIDs into decoded fields and, on top
-//! of those, into findings a tool can show the user. Nothing here talks to an
-//! ECU; reading the DIDs is `mqb_flash_uds::immo::read_immo_snapshot`.
+//! Decodes the raw status DIDs into fields and findings. No bus I/O; reading
+//! the DIDs is `mqb_flash_uds::immo::read_immo_snapshot`.
 //!
-//! **When it applies.** Not just a full flash. The power-class allow-list
-//! `strVarTun` that `CheckTuning` tests `idxTun` against lives in the
-//! calibration area, so writing CAL alone can trip the anti-tuning interlock.
-//! Any operation that writes CAL and then lets the ECU boot the application
-//! software is in scope. Unlock is the exception: it writes CAL, but the ASW
-//! never fully boots afterwards, so `CheckTuning` never evaluates.
+//! Applies to any operation that writes CAL and then boots the ASW, not only a
+//! full flash: the `strVarTun` allow-list that `CheckTuning` tests `idxTun`
+//! against lives in CAL. Unlock is out of scope: it writes CAL but the ASW
+//! never fully boots, so `CheckTuning` never runs.
 //!
-//! **Policy.** The wizard warns and asks for explicit confirmation; it never
-//! hard-refuses, so there is deliberately no `Severity::Block`. An ECU that
-//! will not answer the status DIDs fails *open*: [`Severity::Unknown`] ("could
-//! not be verified"), never a risk.
+//! Policy: warn and confirm, never refuse (no `Severity::Block`). Unreadable
+//! status DIDs fail open as [`Severity::Unknown`], never as a risk.
 //!
-//! **Scope.** Every rule comes from reverse-engineering done on Simos18 alone,
-//! so an [`ImmoSnapshot`] can only be built from an [`ImmoSupport`] token, which
-//! [`ImmoSupport::for_module`] hands out for Simos18 only.
+//! Scope: Simos18 only. An [`ImmoSnapshot`] requires an [`ImmoSupport`] token,
+//! which [`ImmoSupport::for_module`] issues for Simos18 only.
 //!
-//! All reads are `ReadDataByIdentifier` on the module's normal channel (tester
-//! `0x7E0` / ECU `0x7E8`) in the *default* session, with no SecurityAccess and
-//! no immobilizer login.
+//! All reads are `ReadDataByIdentifier` on the normal channel (`0x7E0` /
+//! `0x7E8`) in the default session, no SecurityAccess, no immobilizer login.
 
 use std::collections::HashMap;
 
@@ -33,24 +23,20 @@ use mqb_modules::FlashInfo;
 
 // ── DID list ──────────────────────────────────────────────────────────────────
 
-/// The immobilizer status DIDs, in the order they must be requested.
+/// Immobilizer status DIDs, in request order.
 ///
-/// The order matters: DID `0x2F9` is refused by the ECU unless immobilizer
-/// services 1/3/4/9 have already run in the current session. We do not read
-/// `0x2F9`, but the surrounding order is kept exactly as the research session
-/// used it so that a future addition of `0x2F9` behaves the same way.
+/// Order is kept as verified on the ECU: DID `0x2F9` (not read here) is refused
+/// unless services 1/3/4/9 ran earlier in the session.
 pub const IMMO_DIDS: [u16; 7] = [0x2E0, 0x2ED, 0x2EE, 0x2EF, 0x2FF, 0xF190, 0xF17C];
 
-/// The status DIDs *plus* the signed identity checksum, in an order that makes
-/// the ECU answer it.
+/// Status DIDs plus the signed identity checksum, in an order the ECU accepts.
 ///
-/// Imo service 7 (DID `0x2F9`) refuses with error `0x20` unless services 1, 3,
-/// 4 and 9 have run in this session — DIDs `0x2E0`, `0x2ED`, `0x2EE`, `0xF190`
-/// — which is why they come first.
+/// Imo service 7 (DID `0x2F9`) returns error `0x20` unless services 1, 3, 4
+/// and 9 (DIDs `0x2E0`, `0x2ED`, `0x2EE`, `0xF190`) ran first in this session.
 ///
-/// Use this when the identity checksum is wanted: it is the only way to prove a
-/// dump's `noKeySecu` belongs to the ECU on the bus without writing anything.
-/// The flash pre-flight does not need it and uses [`IMMO_DIDS`].
+/// Use when the identity checksum is needed: it proves a dump's `noKeySecu`
+/// belongs to the ECU on the bus without writing. The flash pre-flight uses
+/// [`IMMO_DIDS`].
 pub const IMMO_DIDS_FULL: [u16; 8] = [
     DID_CHALLENGE,
     DID_STATE,
@@ -62,10 +48,8 @@ pub const IMMO_DIDS_FULL: [u16; 8] = [
     DID_EXTENDED,
 ];
 
-/// Immobilizer challenge, Imo service 1 (DID `0x2E0`).
-///
-/// Four bytes from `ImoRnd`, generated once and then latched until consumed or
-/// the ignition is cycled.
+/// Immobilizer challenge, Imo service 1 (DID `0x2E0`). Four bytes from
+/// `ImoRnd`, latched until consumed or the ignition is cycled.
 pub const DID_CHALLENGE: u16 = 0x2E0;
 /// Signed identity checksum, Imo service 7 (DID `0x2F9`).
 pub const DID_IDENTITY_CKS: u16 = 0x2F9;
@@ -84,24 +68,21 @@ pub const DID_FAZIT: u16 = 0xF17C;
 
 // ── Module gating ─────────────────────────────────────────────────────────────
 
-/// Proof that the target module is one the immobilizer research covers.
+/// Proof that the target module is one the immobilizer rules were verified on.
 ///
-/// This exists so that no caller can run the Simos18 rules against a DQ250,
-/// DQ381 or Haldex and present the result as meaningful. It is required to
-/// build an [`ImmoSnapshot`], which is in turn required by every rule function.
+/// Required to build an [`ImmoSnapshot`], so the Simos18 rules cannot be run
+/// against DQ250, DQ381 or Haldex.
 #[derive(Debug, Clone, Copy)]
 pub struct ImmoSupport {
-    // Private field: the only way to obtain one is `for_module`.
+    // Only obtainable through `for_module`.
     _private: (),
 }
 
 impl ImmoSupport {
-    /// Returns `Some` only for Simos18 (project prefix `SC8`).
+    /// `Some` only for Simos18 (project prefix `SC8`).
     ///
-    /// Simos 12.2 / 16 / 18.1 / 18.10 / 18.4 are excluded: the DID layout and
-    /// tuning-interlock behaviour were only verified on Simos18, and a wrong
-    /// decode would produce a confident, wrong verdict about whether a car
-    /// will start.
+    /// Simos 12.2 / 16 / 18.1 / 18.10 / 18.4 are excluded: DID layout and
+    /// tuning-interlock behaviour were only verified on Simos18.
     pub fn for_module(flash_info: &FlashInfo) -> Option<Self> {
         if flash_info.project_name == "SC8" {
             Some(Self { _private: () })
@@ -113,21 +94,21 @@ impl ImmoSupport {
 
 // ── Severity / findings ───────────────────────────────────────────────────────
 
-/// How serious a finding is. There is intentionally no `Block` variant — the
-/// wizard warns and confirms, it never refuses.
+/// Finding severity. No `Block` variant: the wizard warns and confirms, never
+/// refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
-    /// Informational: nothing about this finding should gate the flash.
+    /// Informational; does not gate the flash.
     Ok,
-    /// The user must be shown this and must explicitly confirm.
+    /// Must be shown and explicitly confirmed.
     Warn,
-    /// The check could not be performed. Fail-open — shown as a caveat, not a risk.
+    /// Check could not run. Fail open: shown as a caveat, not a risk.
     Unknown,
 }
 
 impl Severity {
-    /// Rank used to pick a report-level severity. `Warn` outranks `Unknown`
-    /// because a known risk is more actionable than an unverifiable one.
+    /// Rank for the report-level severity. `Warn` outranks `Unknown`: a known
+    /// risk is more actionable than an unverifiable one.
     fn rank(self) -> u8 {
         match self {
             Severity::Ok => 0,
@@ -146,11 +127,11 @@ impl Severity {
     }
 }
 
-/// Which rule produced a finding. Lets the UI group or filter findings without
-/// string-matching the message text.
+/// Which rule produced a finding, so the UI can group or filter without
+/// matching message text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImmoRule {
-    /// The check itself could not run (DIDs missing or malformed).
+    /// Check could not run (DIDs missing or malformed).
     Unavailable,
     /// R2 — tuning interlock (`idxTun` vs. `strVarTun`).
     TuningInterlock,
@@ -166,8 +147,6 @@ pub enum ImmoRule {
     Lockout,
     /// R8 — last recorded immobilizer error code.
     LastError,
-    /// `bInhAcsMem` — tooling limitation, never an immobilizer risk.
-    MemoryAccess,
     /// R12 — a before/after difference across a flash.
     PostFlashChange,
 }
@@ -177,11 +156,10 @@ pub enum ImmoRule {
 pub struct ImmoFinding {
     /// Which rule produced this.
     pub rule: ImmoRule,
-    /// How the wizard should treat it.
     pub severity: Severity,
-    /// One-line, user-facing summary.
+    /// One-line user-facing summary.
     pub message: String,
-    /// Longer explanation and, where one exists, the recovery path.
+    /// Explanation and recovery path, if any.
     pub detail: String,
 }
 
@@ -201,26 +179,26 @@ impl ImmoFinding {
     }
 }
 
-/// The result of applying every rule to a snapshot.
+/// Result of applying every rule to a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImmoReport {
     /// Worst severity across all findings.
     pub severity: Severity,
-    /// Raw `stStatFct` as reported by the ECU, before R5 disambiguation.
+    /// Raw `stStatFct` as reported, before R5 disambiguation.
     pub reported_state: Option<u8>,
-    /// The state after R5 disambiguation, when it could be determined.
+    /// State after R5 disambiguation, when determinable.
     pub state: Option<ImmoState>,
-    /// Every finding, in rule order.
+    /// All findings, in rule order.
     pub findings: Vec<ImmoFinding>,
 }
 
 impl ImmoReport {
-    /// True when at least one finding is a genuine risk the user must confirm.
+    /// True when at least one finding is `Warn`.
     pub fn has_risk(&self) -> bool {
         self.findings.iter().any(|f| f.severity == Severity::Warn)
     }
 
-    /// Findings the user must explicitly confirm.
+    /// The `Warn` findings.
     pub fn risks(&self) -> impl Iterator<Item = &ImmoFinding> {
         self.findings
             .iter()
@@ -230,20 +208,18 @@ impl ImmoReport {
 
 // ── Snapshot ──────────────────────────────────────────────────────────────────
 
-/// The raw DID bytes read from one ECU at one point in time.
+/// Raw DID bytes read from one ECU at one point in time.
 ///
-/// Raw bytes are stored rather than decoded values so that a before/after
-/// comparison (R12) is exact, including fields no rule currently looks at.
+/// Raw bytes rather than decoded values, so the R12 before/after comparison is
+/// exact, including fields no rule reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImmoSnapshot {
     dids: HashMap<u16, Vec<u8>>,
 }
 
 impl ImmoSnapshot {
-    /// Build a snapshot from an already-collected DID map.
-    ///
-    /// Requires an [`ImmoSupport`] token so a snapshot cannot exist for a module
-    /// the research does not cover.
+    /// Build a snapshot from a collected DID map. Requires an [`ImmoSupport`]
+    /// token.
     pub fn from_dids(_support: ImmoSupport, dids: HashMap<u16, Vec<u8>>) -> Self {
         Self { dids }
     }
@@ -253,7 +229,7 @@ impl ImmoSnapshot {
         self.dids.get(&did).map(|v| v.as_slice())
     }
 
-    /// The DIDs every rule needs, that the ECU did not answer with usable data.
+    /// Required DIDs the ECU did not answer with a full-length payload.
     pub fn missing_required(&self) -> Vec<u16> {
         [
             (DID_STATE, 10usize),
@@ -276,26 +252,24 @@ impl ImmoSnapshot {
         self.raw(DID_FAZIT).map(ascii_string)
     }
 
-    /// The 4-byte challenge from DID `0x2E0`, if the ECU issued one.
+    /// 4-byte challenge from DID `0x2E0`, if present.
     pub fn challenge(&self) -> Option<[u8; 4]> {
         self.raw(DID_CHALLENGE)?.try_into().ok()
     }
 
-    /// The signed identity checksum from DID `0x2F9`, if the ECU answered it.
-    ///
-    /// Absent unless the snapshot was read with [`IMMO_DIDS_FULL`], since the
-    /// ECU refuses this DID until services 1/3/4/9 have run.
+    /// Signed identity checksum from DID `0x2F9`, if present. Only read via
+    /// [`IMMO_DIDS_FULL`]; the ECU refuses it until services 1/3/4/9 have run.
     pub fn identity_checksum(&self) -> Option<&[u8]> {
         self.raw(DID_IDENTITY_CKS)
     }
 
-    /// Every DID the ECU answered, for a raw view.
+    /// Every DID the ECU answered.
     pub fn dids(&self) -> impl Iterator<Item = (u16, &[u8])> {
         self.dids.iter().map(|(k, v)| (*k, v.as_slice()))
     }
 }
 
-/// Render a DID payload as printable ASCII; non-printable bytes become `.`.
+/// DID payload as printable ASCII; non-printable bytes become `.`.
 fn ascii_string(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -309,7 +283,7 @@ fn ascii_string(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Format a byte slice as space-separated uppercase hex, for finding details.
+/// Space-separated uppercase hex.
 fn hex(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -322,32 +296,32 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Immobilizer function state (`stStatFct`).
 ///
-/// Values 3, `0x42` and 4 never appear on the wire — the ECU forces all three to
-/// report as 2 — so they are only ever produced by the R5 disambiguation.
+/// 3, 4 and `0x42` never appear on the wire; the ECU reports all three as 2.
+/// They are only produced by R5 disambiguation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImmoState {
-    /// 1 — neutral, no immobilizer identity has ever been adapted.
+    /// 1: neutral, never adapted.
     NotAdapted,
-    /// 2 — adapted.
+    /// 2: adapted.
     Adapted,
-    /// 3 — hardware-sample adapted (reported as 2).
+    /// 3: hardware-sample adapted (reported as 2).
     HardwareSampleAdapted,
-    /// 4 — adaptation mode (reported as 2).
+    /// 4: adaptation mode (reported as 2).
     AdaptationMode,
-    /// 10 — locked (`noConfMod` remap).
+    /// 10: locked (`noConfMod` remap).
     NoConfMod,
-    /// `0x42` `'B'` — tuning check failed (reported as 2).
+    /// `0x42` `'B'`: tuning check failed (reported as 2).
     TuningCheckFailed,
-    /// `0x58` `'X'` — hardware-sample lock.
+    /// `0x58` `'X'`: hardware-sample lock.
     HardwareSampleLock,
-    /// `0x63` `'c'` — locked.
+    /// `0x63` `'c'`: locked.
     LockedC,
-    /// Anything else the ECU reports.
+    /// Any other reported value.
     Other(u8),
 }
 
 impl ImmoState {
-    /// The `stStatFct` byte this state corresponds to.
+    /// The `stStatFct` byte for this state.
     pub fn raw(self) -> u8 {
         match self {
             ImmoState::NotAdapted => 1,
@@ -362,7 +336,7 @@ impl ImmoState {
         }
     }
 
-    /// Decode a wire value. Never yields 3, 4 or `0x42` — see R5.
+    /// Decode a wire value. Never yields 3, 4 or `0x42`; see R5.
     pub fn from_raw(v: u8) -> ImmoState {
         match v {
             1 => ImmoState::NotAdapted,
@@ -374,7 +348,7 @@ impl ImmoState {
         }
     }
 
-    /// Short human-readable label including the raw value.
+    /// Short label including the raw value.
     pub fn label(self) -> String {
         let text = match self {
             ImmoState::NotAdapted => "neutral / not adapted",
@@ -390,8 +364,8 @@ impl ImmoState {
         format!("{text} (stStatFct = 0x{:02X})", self.raw())
     }
 
-    /// True for the three states in which neither login nor download is
-    /// accepted, so there is no diagnostic recovery (R3).
+    /// True for the states that accept neither login nor download, so there is
+    /// no diagnostic recovery (R3).
     pub fn is_dead(self) -> bool {
         matches!(
             self,
@@ -403,14 +377,14 @@ impl ImmoState {
 /// Decoded DID `0x2ED` (10 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateDid {
-    /// Byte 0 as reported. The ECU forces 3, `0x42` and 4 to report as 2, so a
-    /// value of 2 is ambiguous — resolve it with R5 ([`resolve_state`]).
+    /// Byte 0 as reported. 3, 4 and `0x42` report as 2, so 2 is ambiguous;
+    /// resolve with R5 ([`resolve_state`]).
     pub st_stat_fct: u8,
-    /// Byte 1 — `ctDatBasFazit`.
+    /// Byte 1: `ctDatBasFazit`.
     pub ct_dat_bas_fazit: u8,
-    /// Byte 2 — `idxLab`.
+    /// Byte 2: `idxLab`.
     pub idx_lab: u8,
-    /// Byte 8 bit `0x08` — `bLimModEna`.
+    /// Byte 8 bit `0x08`: `bLimModEna`.
     pub b_lim_mod_ena: bool,
 }
 
@@ -427,26 +401,24 @@ pub fn decode_2ed(p: &[u8]) -> Option<StateDid> {
     })
 }
 
-/// Decoded DID `0x2EE` (10 bytes).
-///
-/// A fully healthy released ECU reads `p[0] = 0x04`, `p[1] = 0xFC`.
+/// Decoded DID `0x2EE` (10 bytes). A healthy released ECU reads
+/// `p[0] = 0x04`, `p[1] = 0xFC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusBitsDid {
-    /// Byte 0 bit `0x04` — ignition on.
+    /// Byte 0 bit `0x04`: ignition on.
     pub ignition_on: bool,
-    /// Byte 1 bit `0x80` — `stStatFct != 3`.
+    /// Byte 1 bit `0x80`: `stStatFct != 3`.
     pub st_not_3: bool,
-    /// Byte 1 bit `0x40` — `stStatFct == 2`.
+    /// Byte 1 bit `0x40`: `stStatFct == 2`.
     pub st_is_2: bool,
-    /// Byte 1 bit `0x20` — `bMstRespRx`, the master (cluster) replied.
+    /// Byte 1 bit `0x20`: `bMstRespRx`, master replied.
     pub b_mst_resp_rx: bool,
-    /// Byte 1 bit `0x10` — `bMstCksVld`, `CrcMaster` accepted.
+    /// Byte 1 bit `0x10`: `bMstCksVld`, `CrcMaster` accepted.
     pub b_mst_cks_vld: bool,
-    /// Byte 1 bit `0x08` — `bMstKeyVld`, PIN accepted.
+    /// Byte 1 bit `0x08`: `bMstKeyVld`, PIN accepted.
     pub b_mst_key_vld: bool,
-    /// `bInhAcsMem` — memory access inhibited. The wire bit (byte 1, `0x04`) is
-    /// **inverted**: set means *not* inhibited, so this field is the logical
-    /// negation of that bit.
+    /// `bInhAcsMem`, memory access inhibited. The wire bit (byte 1, `0x04`) is
+    /// **inverted**: set means not inhibited. This field is the negation.
     pub b_inh_acs_mem: bool,
 }
 
@@ -466,12 +438,12 @@ pub fn decode_2ee(p: &[u8]) -> Option<StatusBitsDid> {
     })
 }
 
-/// Decoded DID `0x2EF` (6 bytes) — lockout timers.
+/// Decoded DID `0x2EF` (6 bytes): lockout timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockoutDid {
-    /// Byte 0 — minutes remaining before a download is accepted again.
+    /// Byte 0: minutes until a download is accepted again.
     pub download_lockout_minutes: u8,
-    /// Byte 1 — minutes remaining before a login is accepted again.
+    /// Byte 1: minutes until a login is accepted again.
     pub login_lockout_minutes: u8,
 }
 
@@ -489,34 +461,34 @@ pub fn decode_2ef(p: &[u8]) -> Option<LockoutDid> {
 /// Decoded DID `0x2FF` (19 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtendedDid {
-    /// Byte 0 — `0x53` `'S'` normally, `0x41` `'A'` on a hardware-sample ECU.
+    /// Byte 0: `0x53` `'S'` production, `0x41` `'A'` hardware sample.
     pub marker: u8,
-    /// Byte 7 — `ctAuthLos`, quantized (see [`unquantize`]).
+    /// Byte 7: `ctAuthLos`, quantized (see [`unquantize`]).
     pub ct_auth_los: u8,
-    /// Byte 8 — `ctWrAccNvm`, quantized (see [`unquantize`]).
+    /// Byte 8: `ctWrAccNvm`, quantized (see [`unquantize`]).
     pub ct_wr_acc_nvm: u8,
-    /// Byte 9 — `idxTun` / PClass.
+    /// Byte 9: `idxTun` / PClass.
     pub idx_tun: u8,
-    /// Bytes 10..15 — `strVarTun`, the five-entry power-class allow-list.
+    /// Bytes 10..15: `strVarTun`, five-entry power-class allow-list.
     pub str_var_tun: [u8; 5],
-    /// Bytes 15..18 — Imo component version, e.g. `08 02 00` = 8.2.0.
+    /// Bytes 15..18: Imo component version, e.g. `08 02 00` = 8.2.0.
     pub imo_version: [u8; 3],
-    /// Byte 18 — last error code. No decode table is available.
+    /// Byte 18: last error code.
     pub last_error: u8,
 }
 
 impl ExtendedDid {
-    /// True when byte 0 reads `0x41` `'A'` — a hardware-sample ECU.
+    /// True when byte 0 is `0x41` `'A'` (hardware-sample ECU).
     pub fn is_hardware_sample(self) -> bool {
         self.marker == 0x41
     }
 
-    /// `ctAuthLos` with the quantization undone; `None` means saturated.
+    /// `ctAuthLos` unquantized; `None` means saturated.
     pub fn auth_loss_count(self) -> Option<u32> {
         unquantize(self.ct_auth_los)
     }
 
-    /// `ctWrAccNvm` with the quantization undone; `None` means saturated.
+    /// `ctWrAccNvm` unquantized; `None` means saturated.
     pub fn nvm_write_count(self) -> Option<u32> {
         unquantize(self.ct_wr_acc_nvm)
     }
@@ -550,9 +522,8 @@ pub fn decode_2ff(p: &[u8]) -> Option<ExtendedDid> {
     })
 }
 
-/// Undo the counter quantization used by DID `0x2FF` bytes 7 and 8.
-///
-/// `None` means the counter is saturated (`255`) and the true value is unknown.
+/// Undo the counter quantization of DID `0x2FF` bytes 7 and 8. `None` means
+/// saturated (`255`).
 pub fn unquantize(v: u8) -> Option<u32> {
     match v {
         255 => None,
@@ -567,20 +538,20 @@ pub fn unquantize(v: u8) -> Option<u32> {
 /// Outcome of the R2 tuning-interlock test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuningStatus {
-    /// `idxTun` is present in a non-zero allow-list.
+    /// `idxTun` is in a non-zero allow-list.
     Ok,
-    /// The allow-list `strVarTun` is entirely zero — nothing can ever match.
+    /// `strVarTun` is all zero; nothing can match.
     AllowListEmpty,
-    /// `idxTun` is not one of the five allow-list entries.
+    /// `idxTun` is not one of the five entries.
     NotAllowed,
 }
 
-/// R2 — the tuning interlock, the only proven silent immobilizer brick.
+/// R2: tuning interlock, the only proven silent immobilizer brick.
 ///
-/// `idxTun` is byte 4 of every authentication plaintext block. Once the ECU
-/// decides the tuning check failed it forces `stStatFct` to `0x42` `'B'` and can
-/// never again produce a `CrcMaster`/`CrcSlave` the cluster accepts. Recovery
-/// needs the `noKeySecu` key, which only exists in a DFlash dump.
+/// `idxTun` is byte 4 of every authentication plaintext block. A failed tuning
+/// check forces `stStatFct` to `0x42` `'B'`, after which no `CrcMaster` /
+/// `CrcSlave` can match. Recovery needs `noKeySecu`, which only exists in a
+/// DFlash dump.
 pub fn tuning_status(ext: &ExtendedDid) -> TuningStatus {
     if ext.str_var_tun.iter().all(|&b| b == 0) {
         TuningStatus::AllowListEmpty
@@ -591,18 +562,16 @@ pub fn tuning_status(ext: &ExtendedDid) -> TuningStatus {
     }
 }
 
-/// True for the states in which the ECU has already zeroed `idxTun`, so an
-/// `idxTun` of 0 there is expected and must not be reported as a tuning
-/// violation (the R2 exception).
+/// States in which the ECU has already zeroed `idxTun`; an `idxTun` of 0 is
+/// expected there and is not an R2 violation.
 fn state_zeroes_idx_tun(st_stat_fct: u8) -> bool {
     matches!(st_stat_fct, 1 | 10 | 0x58 | 0x63)
 }
 
-/// R5 — disambiguate a reported `stStatFct` of 2.
+/// R5: disambiguate a reported `stStatFct` of 2.
 ///
-/// `tuning` is R2's verdict; it is `None` when DID `0x2FF` is unavailable, in
-/// which case the `'B'` / adaptation-mode branch cannot be decided and this
-/// returns `None`.
+/// `tuning` is R2's verdict. `None` (DID `0x2FF` unavailable) makes the `'B'`
+/// vs. adaptation-mode branch undecidable, and this returns `None`.
 pub fn resolve_state(
     state: &StateDid,
     bits: &StatusBitsDid,
@@ -617,8 +586,7 @@ pub fn resolve_state(
     if !bits.st_not_3 {
         return Some(ImmoState::HardwareSampleAdapted);
     }
-    // 0x80 set, 0x40 clear: either the tuning lock or adaptation mode, told
-    // apart by R2's membership test.
+    // 0x80 set, 0x40 clear: tuning lock or adaptation mode, split by R2.
     match tuning? {
         TuningStatus::Ok => Some(ImmoState::AdaptationMode),
         _ => Some(ImmoState::TuningCheckFailed),
@@ -628,23 +596,22 @@ pub fn resolve_state(
 /// Outcome of the R6 lock/release ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockStatus {
-    /// The ECU has verified the cluster's `CrcMaster` and PIN.
+    /// ECU verified the cluster's `CrcMaster` and PIN.
     ///
-    /// This is *not* the same as "the immobilizer is released": those two bits
-    /// mean full release only for authentication variant A. Variants B and C
-    /// need a bit DID `0x2EE` does not publish.
+    /// Not the same as "released": those two bits mean full release only for
+    /// variant A. Variants B and C need a bit DID `0x2EE` does not publish.
     MasterVerified,
-    /// Ignition is off; the ECU does not authenticate on bench power.
+    /// Ignition off; the ECU does not authenticate on bench power.
     IgnitionOff,
-    /// No master reply — nothing is answering on CAN `0x011`.
+    /// Nothing answered on CAN `0x011`.
     NoMasterReply,
-    /// `CrcMaster` was rejected (wrong `noKeySecu`, `idxLab` or `idxTun`).
+    /// `CrcMaster` rejected (wrong `noKeySecu`, `idxLab` or `idxTun`).
     CrcMasterRejected,
-    /// `CrcMaster` was accepted but the PIN mask was rejected (wrong `noKeyMst`).
+    /// `CrcMaster` accepted, PIN mask rejected (wrong `noKeyMst`).
     PinRejected,
 }
 
-/// R6 — current lock / release status, evaluated in the documented order.
+/// R6: lock/release status, evaluated in ladder order.
 pub fn lock_status(bits: &StatusBitsDid) -> LockStatus {
     if bits.b_mst_cks_vld && bits.b_mst_key_vld {
         LockStatus::MasterVerified
@@ -661,10 +628,9 @@ pub fn lock_status(bits: &StatusBitsDid) -> LockStatus {
 
 // ── Assessment ────────────────────────────────────────────────────────────────
 
-/// Apply R2–R8 plus the `bInhAcsMem` tooling note to a snapshot.
+/// Apply R2 to R8 to a snapshot.
 ///
-/// Fail-open: anything that cannot be decoded yields [`Severity::Unknown`]
-/// findings, never risks.
+/// Fail open: anything undecodable yields [`Severity::Unknown`], never a risk.
 pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
     let mut findings = Vec::new();
 
@@ -673,8 +639,7 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
     let lockout = snapshot.raw(DID_LOCKOUT).and_then(decode_2ef);
     let ext = snapshot.raw(DID_EXTENDED).and_then(decode_2ff);
 
-    // Fail-open: say which of the required DIDs are missing, then evaluate
-    // whatever did come back.
+    // Report missing required DIDs, then evaluate whatever did come back.
     let missing = snapshot.missing_required();
     if !missing.is_empty() {
         let list = missing
@@ -686,16 +651,15 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
             ImmoRule::Unavailable,
             Severity::Unknown,
             format!("Immobilizer status could not be verified (no usable answer for DID {list})."),
-            "The ECU did not answer, or answered with a short payload. This is not evidence of a \
-             problem — the check simply could not run. Flashing is not known to be unsafe here, \
-             but the immobilizer state is unverified.",
+            "The ECU did not answer, or answered with a short payload. The check could not run; \
+             this is not evidence of a problem, but the immobilizer state is unverified.",
         ));
     }
 
     let tuning = ext.as_ref().map(tuning_status);
 
-    // R2 — tuning interlock. Skipped in the states where the ECU has already
-    // zeroed idxTun; those are reported by R3/R4 instead.
+    // R2: tuning interlock. Skipped where the ECU has already zeroed idxTun;
+    // R3/R4 report those states.
     if let (Some(ext), Some(tuning)) = (ext.as_ref(), tuning) {
         let already_zeroed = state
             .map(|s| state_zeroes_idx_tun(s.st_stat_fct))
@@ -725,24 +689,24 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
         }
     }
 
-    // R3 / R4 — the states that speak for themselves.
+    // R3 / R4: dead and not-adapted states.
     if let Some(st) = state {
         let raw_state = ImmoState::from_raw(st.st_stat_fct);
         if raw_state.is_dead() {
             let mut detail = String::from(
-                "In this state the ECU accepts neither a login nor a download, so there is no \
+                "The ECU accepts neither a login nor a download in this state, so there is no \
                  diagnostic recovery. Flashing ASW/CAL will not change it.",
             );
             if raw_state == ImmoState::HardwareSampleLock {
                 detail.push_str(match ext.as_ref().map(|e| e.is_hardware_sample()) {
                     Some(true) => " Corroborated by DID 0x2FF byte 0 = 0x41 'A' (hardware sample).",
                     Some(false) => {
-                        " Note: DID 0x2FF byte 0 reads 0x53 'S', which does not corroborate the \
+                        " DID 0x2FF byte 0 reads 0x53 'S', which does not corroborate the \
                          hardware-sample lock."
                     }
                     None => {
-                        " DID 0x2FF was not readable, so the hardware-sample marker could not \
-                             be corroborated."
+                        " DID 0x2FF was not readable; the hardware-sample marker could not be \
+                         corroborated."
                     }
                 });
             }
@@ -764,12 +728,11 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
         }
     }
 
-    // R5 — what a reported 2 really means.
+    // R5: resolve a reported 2.
     let resolved = match (state.as_ref(), bits.as_ref()) {
         (Some(st), Some(b)) => resolve_state(st, b, tuning),
-        // Without 0x2EE a reported 2 is genuinely ambiguous. Do NOT fall back
-        // to `from_raw`, which would resolve it to Adapted and claim "adapted
-        // and healthy" on the strength of a bit that was never read.
+        // Without 0x2EE a reported 2 is ambiguous. Do not fall back to
+        // `from_raw`: that would claim Adapted on a bit that was never read.
         (Some(st), None) if st.st_stat_fct == 2 => None,
         (Some(st), None) => Some(ImmoState::from_raw(st.st_stat_fct)),
         _ => None,
@@ -787,9 +750,8 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
                     ImmoRule::HiddenState,
                     Severity::Warn,
                     "The reported state of 2 is really 3 — hardware-sample adapted.",
-                    "DID 0x2EE byte 1 bit 0x80 is clear, which means stStatFct is actually 3. The \
-                     ECU is a hardware sample; its immobilizer behaviour is not that of a \
-                     production ECU.",
+                    "DID 0x2EE byte 1 bit 0x80 is clear, so stStatFct is actually 3. The ECU is \
+                     a hardware sample; its immobilizer behaviour differs from a production ECU.",
                 )),
                 Some(ImmoState::AdaptationMode) => findings.push(ImmoFinding::new(
                     ImmoRule::HiddenState,
@@ -802,54 +764,53 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
                     ImmoRule::HiddenState,
                     Severity::Warn,
                     "The reported state of 2 is really 'B' (0x42) — the tuning check failed.",
-                    "The ECU forces 'B' to report as 2. In 'B' the ECU can never produce a \
-                     matching CrcMaster/CrcSlave, so it will not start. Recovery is the 0x04/0x80 \
-                     login, which requires the noKeySecu key — that key only exists in a DFlash \
-                     dump.",
+                    "The ECU reports 'B' as 2. In 'B' it cannot produce a matching \
+                     CrcMaster/CrcSlave and will not start. Recovery is the 0x04/0x80 login, \
+                     which requires noKeySecu; that key only exists in a DFlash dump.",
                 )),
                 _ => findings.push(ImmoFinding::new(
                     ImmoRule::HiddenState,
                     Severity::Unknown,
                     "The reported immobilizer state of 2 could not be disambiguated.",
-                    "The ECU forces states 3, 4 and 'B' (0x42) to report as 2. Telling them apart \
-                     needs DID 0x2EE and DID 0x2FF, and at least one of them was unavailable.",
+                    "States 3, 4 and 'B' (0x42) all report as 2. Telling them apart needs DID \
+                     0x2EE and DID 0x2FF; at least one was unavailable.",
                 )),
             }
         }
     }
 
-    // R6 — lock / release status. Ignition-off and no-master-reply are Unknown
-    // rather than Warn: both are normal on a bench harness.
+    // R6: lock/release status. Ignition-off and no-master-reply are Unknown, not
+    // Warn: both are normal on a bench harness.
     if let Some(b) = bits.as_ref() {
         let (severity, message, detail) = match lock_status(b) {
             LockStatus::MasterVerified => (
                 Severity::Ok,
                 "The ECU has verified the cluster's CrcMaster and PIN.".to_string(),
-                "Note this is not the same as 'the immobilizer is released': bMstCksVld plus \
-                 bMstKeyVld equal full release only for authentication variant A. Variants B and C \
-                 need a bit that DID 0x2EE does not publish."
+                "Not the same as 'the immobilizer is released': bMstCksVld plus bMstKeyVld \
+                 equal full release only for authentication variant A. Variants B and C need a \
+                 bit that DID 0x2EE does not publish."
                     .to_string(),
             ),
             LockStatus::IgnitionOff => (
                 Severity::Unknown,
                 "Ignition is off, so the immobilizer authentication state is unverified."
                     .to_string(),
-                "The ECU does not authenticate on bench power. Turn the ignition on to read a \
-                 meaningful lock state."
+                "The ECU does not authenticate on bench power. Turn the ignition on to read the \
+                 lock state."
                     .to_string(),
             ),
             LockStatus::NoMasterReply => (
                 Severity::Unknown,
-                "No master reply — nothing is answering on CAN 0x011.".to_string(),
+                "No master reply: nothing is answering on CAN 0x011.".to_string(),
                 "The cluster (immobilizer master) did not respond, so the ECU could not attempt \
-                 authentication. This is expected on a bench harness with no cluster present."
+                 authentication. Expected on a bench harness with no cluster."
                     .to_string(),
             ),
             LockStatus::CrcMasterRejected => (
                 Severity::Warn,
                 "The ECU rejected the cluster's CrcMaster.".to_string(),
-                "CrcMaster is computed over noKeySecu, idxLab and idxTun; a rejection means one \
-                 of those does not match the cluster. The ECU will not start in this state."
+                "CrcMaster is computed over noKeySecu, idxLab and idxTun; one of those does not \
+                 match the cluster. The ECU will not start in this state."
                     .to_string(),
             ),
             LockStatus::PinRejected => (
@@ -869,7 +830,7 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
         ));
     }
 
-    // R7 — lockout timers.
+    // R7: lockout timers.
     if let Some(lo) = lockout {
         if lo.download_lockout_minutes != 0 {
             findings.push(ImmoFinding::new(
@@ -879,9 +840,7 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
                     "A download lockout is counting down: {} minute(s) remaining.",
                     lo.download_lockout_minutes
                 ),
-                "The ECU will refuse an immobilizer download until the lockout expires, so the \
-                 recovery path is unavailable for that long."
-                    .to_string(),
+                "The ECU refuses immobilizer downloads until the lockout expires.".to_string(),
             ));
         }
         if lo.login_lockout_minutes != 0 {
@@ -892,15 +851,12 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
                     "A login lockout is counting down: {} minute(s) remaining.",
                     lo.login_lockout_minutes
                 ),
-                "The ECU will refuse an immobilizer login until the lockout expires, so the \
-                 recovery path is unavailable for that long."
-                    .to_string(),
+                "The ECU refuses immobilizer logins until the lockout expires.".to_string(),
             ));
         }
     }
 
-    // R8 — last error code. Unknown, not Warn: no decode table exists, so we
-    // can report the number but not what it means.
+    // R8: last error code. Unknown, not Warn: only the raw code is reported.
     if let Some(e) = ext.as_ref() {
         if e.last_error != 0 {
             findings.push(ImmoFinding::new(
@@ -910,23 +866,7 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
                     "The immobilizer recorded error code 0x{:02X} (DID 0x2FF byte 18).",
                     e.last_error
                 ),
-                "No decode table for these codes is available, so the raw value is all that can \
-                 be reported."
-                    .to_string(),
-            ));
-        }
-    }
-
-    // bInhAcsMem — a tooling limitation, deliberately never an immobilizer risk.
-    if let Some(b) = bits.as_ref() {
-        if b.b_inh_acs_mem {
-            findings.push(ImmoFinding::new(
-                ImmoRule::MemoryAccess,
-                Severity::Ok,
-                "Raw memory read (UDS 0x23) and CCP are disabled on this ECU.",
-                "This is a tooling limitation, not an immobilizer risk. bInhAcsMem gates only UDS \
-                 0x23 ReadMemoryByAddress and the CCP/ETK interface. It has no effect on engine \
-                 start, on immobilizer authentication, or on the bootloader.",
+                "Only the raw code is reported here.".to_string(),
             ));
         }
     }
@@ -943,25 +883,25 @@ pub fn assess(snapshot: &ImmoSnapshot) -> ImmoReport {
     }
 }
 
-/// Shared explanation for both R2 failure modes.
+/// Detail text for both R2 failure modes.
 fn tuning_detail(ext: &ExtendedDid) -> String {
     format!(
-        "This is the only proven silent immobilizer lock. idxTun (0x{:02X}) is byte 4 of every \
-         authentication plaintext block, so once the ECU forces stStatFct to 'B' (0x42) it can \
-         never produce a matching CrcMaster/CrcSlave and the engine will not start. Allow-list \
-         strVarTun = [{}]. Recovery requires the noKeySecu key, which only exists in a DFlash dump.",
+        "idxTun (0x{:02X}) is byte 4 of every authentication plaintext block. Once the ECU \
+         forces stStatFct to 'B' (0x42) it cannot produce a matching CrcMaster/CrcSlave and the \
+         engine will not start. Allow-list strVarTun = [{}]. Recovery requires noKeySecu, which \
+         only exists in a DFlash dump.",
         ext.idx_tun,
         hex(&ext.str_var_tun)
     )
 }
 
-// ── R12 — post-flash diff ─────────────────────────────────────────────────────
+// ── R12: post-flash diff ──────────────────────────────────────────────────────
 
-/// R12 — compare a snapshot taken before the flash with one taken after and
-/// report anything that indicates the flash bricked the immobilizer.
+/// R12: compare before/after snapshots and report changes that indicate the
+/// flash bricked the immobilizer.
 ///
-/// Returns an empty vector when nothing changed. DIDs that are missing from
-/// either side yield an [`Severity::Unknown`] finding rather than a risk.
+/// Empty when nothing changed. DIDs missing on either side yield
+/// [`Severity::Unknown`], not a risk.
 pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<ImmoFinding> {
     let mut findings = Vec::new();
 
@@ -980,10 +920,10 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
         findings.push(ImmoFinding::new(
             ImmoRule::Unavailable,
             Severity::Unknown,
-            "The post-flash immobilizer comparison is incomplete — one or both snapshots are \
+            "The post-flash immobilizer comparison is incomplete: one or both snapshots are \
              missing DID 0x2ED or DID 0x2FF.",
-            "Whatever could be compared is reported; the rest is unverified. This is not evidence \
-             of a problem.",
+            "What could be compared is reported; the rest is unverified. Not evidence of a \
+             problem.",
         ));
     }
 
@@ -998,13 +938,13 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
                     hex(&a.str_var_tun)
                 ),
                 "strVarTun is the allow-list the tuning interlock tests idxTun against. It can \
-                 only be rewritten through DID 0x2E2, which requires the noKeySecu key — and that \
-                 key only exists in a DFlash dump."
+                 only be rewritten through DID 0x2E2, which requires noKeySecu; that key only \
+                 exists in a DFlash dump."
                     .to_string(),
             ));
         }
-        // Only blame the flash if the membership held beforehand — `assess`
-        // reports a pre-existing failure as R2 on the "before" snapshot.
+        // Only blame the flash if membership held beforehand; `assess` reports
+        // a pre-existing failure as R2 on the "before" snapshot.
         if b.str_var_tun.contains(&b.idx_tun) && !a.str_var_tun.contains(&a.idx_tun) {
             findings.push(ImmoFinding::new(
                 ImmoRule::PostFlashChange,
@@ -1014,9 +954,8 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
                     a.idx_tun,
                     hex(&a.str_var_tun)
                 ),
-                "This is the tuning interlock tripping. The only recovery is rewriting idxTun via \
-                 DID 0x2E2, which requires the noKeySecu key — and that key only exists in a \
-                 DFlash dump."
+                "The tuning interlock has tripped. The only recovery is rewriting idxTun via DID \
+                 0x2E2, which requires noKeySecu; that key only exists in a DFlash dump."
                     .to_string(),
             ));
         }
@@ -1024,7 +963,7 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
             findings.push(ImmoFinding::new(
                 ImmoRule::PostFlashChange,
                 Severity::Warn,
-                "DID 0x2FF byte 0 flipped from 0x53 'S' to 0x41 'A' — the ECU now reports itself \
+                "DID 0x2FF byte 0 flipped from 0x53 'S' to 0x41 'A': the ECU now reports itself \
                  as a hardware sample.",
                 "No diagnostic recovery for this transition is known.".to_string(),
             ));
@@ -1043,14 +982,13 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
                     b.st_stat_fct,
                     after_state.label()
                 ),
-                "There is no diagnostic recovery from stStatFct 10, 0x58 or 0x63 — the ECU \
+                "There is no diagnostic recovery from stStatFct 10, 0x58 or 0x63: the ECU \
                  accepts neither a login nor a download."
                     .to_string(),
             ));
         }
 
-        // A reported 2 that has lost bit 0x40 means the ECU is really in 3, 4 or
-        // 'B' now; 'B' is the outcome that matters.
+        // A reported 2 that lost bit 0x40 is really 3, 4 or 'B' now.
         if let (Some(bb), Some(ba)) = (bits_before, bits_after) {
             if a.st_stat_fct == 2 && bb.st_is_2 && !ba.st_is_2 {
                 findings.push(ImmoFinding::new(
@@ -1058,9 +996,9 @@ pub fn diff_after_flash(before: &ImmoSnapshot, after: &ImmoSnapshot) -> Vec<Immo
                     Severity::Warn,
                     "The ECU still reports stStatFct 2 but has lost DID 0x2EE bit 0x40, so it is \
                      no longer really in state 2.",
-                    "The ECU forces states 3, 4 and 'B' (0x42) to report as 2. If it has moved to \
-                     'B', recovery is the 0x04/0x80 login, which requires the noKeySecu key — and \
-                     that key only exists in a DFlash dump."
+                    "States 3, 4 and 'B' (0x42) all report as 2. If it has moved to 'B', \
+                     recovery is the 0x04/0x80 login, which requires noKeySecu; that key only \
+                     exists in a DFlash dump."
                         .to_string(),
                 ));
             }
@@ -1116,13 +1054,12 @@ mod tests {
         v
     }
 
-    /// A reported state of 2 is ambiguous by design; without DID 0x2EE the
-    /// report must not claim the ECU is adapted and healthy.
+    /// Without DID 0x2EE a reported 2 must not resolve to Adapted.
     #[test]
     fn state_2_without_0x2ee_is_not_reported_as_healthy() {
         let snap = snapshot(&[
             (0x2ED, p2ed(2)),
-            // 0x2EE deliberately absent.
+            // 0x2EE absent.
             (0x2FF, p2ff(0x53, 0x6A, [0x6A, 0, 0, 0, 0], 0)),
         ]);
         let report = assess(&snap);
@@ -1149,8 +1086,7 @@ mod tests {
         }
     }
 
-    /// An ECU that already failed the tuning interlock before we touched it
-    /// must not have that pre-existing condition attributed to the flash.
+    /// A pre-existing tuning violation is not attributed to the flash.
     #[test]
     fn pre_existing_tuning_violation_is_not_blamed_on_the_flash() {
         let bad = p2ff(0x53, 0x88, [0x42, 0x43, 0x00, 0x45, 0x44], 0);
@@ -1169,7 +1105,7 @@ mod tests {
             "unchanged snapshots must produce no post-flash membership finding: {findings:#?}"
         );
 
-        // But a membership that really was lost across the flash still reports.
+        // Membership lost across the flash still reports.
         let good = p2ff(0x53, 0x6A, [0x6A, 0, 0, 0, 0], 0);
         let lost = p2ff(0x53, 0x6A, [0x42, 0x43, 0x00, 0x45, 0x44], 0);
         let before_ok = snapshot(&[(0x2ED, p2ed(2)), (0x2EE, p2ee(0x04, 0xFC)), (0x2FF, good)]);
@@ -1183,7 +1119,7 @@ mod tests {
         );
     }
 
-    /// The healthy reference ECU: adapted, released, idxTun 0x6A allowed.
+    /// Healthy reference ECU: adapted, released, idxTun 0x6A allowed.
     fn healthy() -> ImmoSnapshot {
         snapshot(&[
             (DID_STATE, p2ed(2)),
@@ -1218,7 +1154,7 @@ mod tests {
 
     #[test]
     fn healthy_reference_bits_decode() {
-        // 0x04 / 0xFC is the documented fully-healthy released reading.
+        // 0x04 / 0xFC: healthy released reading.
         let bits = decode_2ee(&p2ee(0x04, 0xFC)).unwrap();
         assert!(bits.ignition_on);
         assert!(bits.st_not_3);
@@ -1226,7 +1162,7 @@ mod tests {
         assert!(bits.b_mst_resp_rx);
         assert!(bits.b_mst_cks_vld);
         assert!(bits.b_mst_key_vld);
-        // Bit 0x04 is set in 0xFC, and it is inverted: NOT inhibited.
+        // Bit 0x04 set in 0xFC; inverted, so not inhibited.
         assert!(!bits.b_inh_acs_mem);
         assert_eq!(lock_status(&bits), LockStatus::MasterVerified);
     }
@@ -1276,8 +1212,7 @@ mod tests {
 
     #[test]
     fn dead_states_zeroing_idx_tun_do_not_report_a_tuning_violation() {
-        // R2's exception: in state 0x58 the ECU has already zeroed idxTun, so
-        // the all-zero reading is expected and R3 is the right finding.
+        // In state 0x58 the ECU has already zeroed idxTun; R3 is the finding.
         let snap = snapshot(&[
             (DID_STATE, p2ed(0x58)),
             (DID_STATUS_BITS, p2ee(0x04, 0x3C)),
@@ -1410,8 +1345,8 @@ mod tests {
 
     #[test]
     fn lock_ladder_order() {
-        // Ignition off, but both validity bits set -> still "master verified":
-        // the released test comes first.
+        // Ignition off, both validity bits set -> MasterVerified; that test
+        // comes first.
         let bits = decode_2ee(&p2ee(0x00, 0x18)).unwrap();
         assert_eq!(lock_status(&bits), LockStatus::MasterVerified);
         // Ignition off with nothing else set.
@@ -1441,28 +1376,6 @@ mod tests {
             .message
             .contains("verified the cluster's CrcMaster and PIN"));
         assert!(!f.message.to_lowercase().contains("immobilizer is released"));
-    }
-
-    #[test]
-    fn inhibited_memory_access_is_informational_only() {
-        // Byte 1 bit 0x04 clear -> bInhAcsMem true (inverted bit).
-        let snap = snapshot(&[
-            (DID_STATE, p2ed(2)),
-            (DID_STATUS_BITS, p2ee(0x04, 0xF8)),
-            (
-                DID_EXTENDED,
-                p2ff(0x53, 0x6A, [0x6A, 0x00, 0x00, 0x00, 0x00], 0x00),
-            ),
-        ]);
-        let report = assess(&snap);
-        let f = report
-            .findings
-            .iter()
-            .find(|f| f.rule == ImmoRule::MemoryAccess)
-            .expect("bInhAcsMem finding");
-        assert_eq!(f.severity, Severity::Ok);
-        assert!(f.message.contains("UDS 0x23"));
-        assert!(!report.has_risk());
     }
 
     #[test]

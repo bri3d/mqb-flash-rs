@@ -1,15 +1,14 @@
-//! The identity tab: writing a new immobilizer record over UDS.
+//! Identity tab: write a new immobilizer record over UDS.
 //!
-//! One `2E 02 E2` write carries the VIN, `noKeySecu`, `idxTun`, the flags and
-//! `ctDatBasFazit`, encrypted under the key the ECU holds **now**. It needs no
-//! login and no SecurityAccess — possession of that key is the authorisation.
+//! One `2E 02 E2` write carries VIN, `noKeySecu`, `idxTun`, flags and
+//! `ctDatBasFazit`, encrypted under the key the ECU holds now. No login or
+//! SecurityAccess; the key is the authorisation.
 //!
-//! The record has no slot for `noKeyMst`, and the flags byte cannot drop bit 7,
-//! so every download leaves the ECU in `stStatFct` 4 waiting to be told the PIN.
-//! That second step is deliberately **not** part of this screen: a tester
-//! connected through the vehicle gateway cannot see CAN `0x010`/`0x011` and so
-//! cannot supply it. The car's own cluster does it on the next ignition cycle;
-//! on a bench, the master tab does.
+//! The record has no `noKeyMst` slot and the flags byte cannot clear bit 7, so
+//! every download leaves the ECU in `stStatFct` 4 awaiting the PIN. That step
+//! is not on this screen: a tester behind the vehicle gateway cannot see CAN
+//! `0x010`/`0x011`. The car's cluster supplies it on the next ignition cycle;
+//! on a bench, the Master tab does.
 
 use iced::widget::{button, checkbox, column, row, text, text_input, Column, Space};
 use iced::{Alignment, Element, Length};
@@ -26,7 +25,7 @@ use crate::widgets::{coloured, field, group, panel, MONO};
 pub fn view(state: &State) -> Element<'_, Message> {
     let mut col: Column<Message> = column![].spacing(12);
 
-    // What kind of write.
+    // Write kind.
     let mut modes = column![].spacing(4);
     for mode in IdentityMode::ALL {
         modes = modes.push(iced::widget::radio(
@@ -40,17 +39,17 @@ pub fn view(state: &State) -> Element<'_, Message> {
         column![text("What to write").size(15), modes, mode_note(state)].spacing(8),
     ));
 
-    // Where the keys come from.
+    // Key sources.
     col = col.push(view_secrets::view(
         state,
         Which::Target,
-        "The ECU on the bus (its current key encrypts the write)",
+        "Target ECU (its current key encrypts the write)",
     ));
     if state.identity_mode == IdentityMode::Transplant {
         col = col.push(view_secrets::view(
             state,
             Which::Donor,
-            "The donor identity to write onto it",
+            "Donor identity to write",
         ));
     }
 
@@ -76,15 +75,15 @@ pub fn view(state: &State) -> Element<'_, Message> {
                 column![
                     coloured(message.clone(), theme::good),
                     coloured(
-                        "The change lives in ImoDat's RAM copy only. Power the ECU down cleanly \
-                         so it is written to NVRAM — pulling power loses it.",
+                        "The change is in ImoDat's RAM copy only. Power the ECU down cleanly so \
+                         it is written to NVRAM; pulling power loses it.",
                         theme::warning,
                     ),
                 ]
                 .spacing(4),
             ),
             Err(error) => panel(coloured(
-                format!("The ECU rejected the download: {error}"),
+                format!("ECU rejected the download: {error}"),
                 theme::danger,
             )),
         });
@@ -97,13 +96,12 @@ fn mode_note(state: &State) -> Element<'_, Message> {
     coloured(
         match state.identity_mode {
             IdentityMode::Transplant => {
-                "Moves the donor's whole identity — VIN, noKeySecu, idxTun, flags and \
-                 ctDatBasFazit — onto the ECU on the bus. idxLab, noKeySlave, bLock and \
-                 bInhAcsMem cannot be moved."
+                "Writes the donor's VIN, noKeySecu, idxTun, flags and ctDatBasFazit onto the \
+                 target ECU. idxLab, noKeySlave, bLock and bInhAcsMem cannot be moved."
             }
             IdentityMode::PowerClass => {
-                "The download service is the only way to write idxTun, so a power-class change \
-                 rewrites the whole record with every other field left as it stands."
+                "Only the download service can write idxTun, so this rewrites the whole record \
+                 with every other field unchanged."
             }
             IdentityMode::Vin => {
                 "Rewrites the immobilizer record's VIN. Other NVRAM channels carrying vehicle \
@@ -124,7 +122,7 @@ fn overrides(state: &State) -> Element<'_, Message> {
                 "ECU reports 0x{current:02X}; allow-list {}",
                 hex_spaced(&allow)
             ),
-            _ => "connect and refresh to see the ECU's allow-list".into(),
+            _ => "connect and read to see the ECU's allow-list".into(),
         };
         rows.push(
             row![
@@ -194,9 +192,9 @@ fn overrides(state: &State) -> Element<'_, Message> {
             .into(),
         );
         rows.push(coloured(
-            "idxLab selects the master key both sides hash. It is production data, so no \
-             download can change it — if the donor car's differs, that car's cluster and this \
-             ECU can never agree.",
+            "idxLab selects the master key both sides hash. It is production data and no \
+             download can change it; if the donor car's differs, its cluster and this ECU will \
+             never agree.",
             theme::muted,
         ));
     }
@@ -249,7 +247,7 @@ fn plan_panel<'a>(state: &'a State, plan: &'a mqb_immo::DownloadPlan) -> Element
     rows.push(field(
         "noKeyMst",
         format!(
-            "{:04X}  — no slot in the record; learned over CAN afterwards",
+            "{:04X}  (no slot in the record; learned over CAN afterwards)",
             plan.no_key_mst
         ),
     ));
@@ -257,14 +255,14 @@ fn plan_panel<'a>(state: &'a State, plan: &'a mqb_immo::DownloadPlan) -> Element
     rows.push(field("Plaintext", hex(&plan.plaintext)));
     rows.push(field("Request", hex(&plan.request_frame())));
 
-    group("The download", rows)
+    group("Download", rows)
 }
 
 fn preflight_panel(state: &State) -> Element<'_, Message> {
     if state.preflight.is_empty() {
         return panel(coloured(
-            "No checks were run, because there is no live reading of the ECU. Connect and \
-             refresh the Live tab before sending anything.",
+            "No checks run: no live reading of the ECU. Connect and read on the Live tab \
+             before sending.",
             theme::warning,
         ));
     }
@@ -289,8 +287,7 @@ fn preflight_panel(state: &State) -> Element<'_, Message> {
 
 fn send_panel(state: &State) -> Element<'_, Message> {
     let blocked = !state.preflight.blockers().is_empty();
-    // No preflight items at all means no live reading was available — nothing
-    // was checked, which is not the same as everything passing.
+    // Empty preflight means no live reading: nothing checked, not a pass.
     let unchecked = state.preflight.is_empty();
     let connected = state.connection.is_connected();
 
@@ -298,21 +295,19 @@ fn send_panel(state: &State) -> Element<'_, Message> {
 
     col = col.push(coloured(
         "This write leaves the ECU in adaptation mode. It will not start until a master \
-         supplies noKeyMst — the car's own cluster on the next ignition cycle, or the Master \
-         tab if this tool is on the powertrain bus.",
+         supplies noKeyMst: the car's cluster on the next ignition cycle, or the Master tab \
+         if this tool is on the powertrain bus.",
         theme::warning,
     ));
 
     if !state.connection.has_raw_can() {
         col = col.push(coloured(
-            "This connection cannot play the master, so the PIN step will have to be done by \
-             the car's cluster.",
+            "This connection cannot emulate the master; the car's cluster must do the PIN step.",
             theme::muted,
         ));
     }
 
-    // The label has to say what is actually being agreed to. "I have read the
-    // checks" is a lie when there were none.
+    // The label states what is being agreed to; there may be no checks to have read.
     let confirm_label = if blocked {
         "Send anyway, over the blockers above"
     } else if unchecked {
@@ -350,8 +345,8 @@ fn send_panel(state: &State) -> Element<'_, Message> {
     }
     if unchecked {
         col = col.push(coloured(
-            "Nothing has been checked against a live ECU: neither the key, nor the ignition, \
-             nor the anti-tuning allow-list.",
+            "Nothing checked against a live ECU: not the key, the ignition, or the anti-tuning \
+             allow-list.",
             theme::danger,
         ));
     }

@@ -1,6 +1,4 @@
-//! Module registry — maps module names to FlashInfo configs.
-//!
-//! This is the canonical source of truth shared by the CLI and GUI.
+//! Module registry: module name to FlashInfo. Canonical for CLI and GUI.
 
 use crate::modules::{
     dq250mqb::DQ250_FLASH_INFO, dq381::DQ381_FLASH_INFO, haldex4motion::HALDEX_FLASH_INFO,
@@ -10,10 +8,8 @@ use crate::modules::{
 };
 use crate::FlashInfo;
 
-/// All supported module names (including aliases) and their configs.
-///
-/// Aliases share the same `&FlashInfo`.  `module_names()` returns only the
-/// canonical (first) name for each unique config.
+/// All module names (aliases included) and their configs. Aliases share one
+/// `&FlashInfo`; `module_names()` returns the first name per config.
 pub static MODULES: &[(&str, &FlashInfo)] = &[
     ("simos18", &S18_FLASH_INFO),
     ("simos122", &S122_FLASH_INFO),
@@ -31,12 +27,12 @@ pub static MODULES: &[(&str, &FlashInfo)] = &[
     ("haldex4motion", &HALDEX_FLASH_INFO), // alias
 ];
 
-/// Look up a [`FlashInfo`] by its module name (including aliases).
+/// [`FlashInfo`] by module name or alias.
 pub fn get_flash_info(name: &str) -> Option<&'static FlashInfo> {
     MODULES.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
 }
 
-/// List canonical module names (one per unique ECU config, no aliases).
+/// Canonical module names, one per unique config.
 pub fn module_names() -> Vec<&'static str> {
     let mut seen: Vec<*const FlashInfo> = Vec::new();
     MODULES

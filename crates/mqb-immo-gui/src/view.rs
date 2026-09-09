@@ -20,7 +20,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     .into()
 }
 
-/// The one piece of chrome that is always visible: what we are connected to.
+/// Interface picker, connect button and connection status.
 fn connection_bar(state: &State) -> Element<'_, Message> {
     let kinds = [
         (InterfaceKind::J2534, "J2534 (raw CAN)"),
@@ -71,18 +71,17 @@ fn connection_bar(state: &State) -> Element<'_, Message> {
             let note = if *raw_can {
                 "raw CAN available"
             } else {
-                "no raw CAN — master emulation unavailable"
+                "no raw CAN, master emulation unavailable"
             };
             coloured(format!("Connected on {interface} ({note})"), theme::good)
         }
     };
 
-    // Say up front when the chosen interface cannot carry master emulation:
-    // better to see it while choosing than after connecting.
+    // Warn before connecting when the chosen interface cannot carry master emulation.
     let caveat: Element<Message> =
         if !state.interface_supports_master() && !state.connection.is_connected() {
             coloured(
-                "A hardware ISO 15765 channel hides the raw frames, so the master emulator cannot \
+                "A hardware ISO 15765 channel hides raw frames, so the master emulator cannot \
              hear the ECU. Use 'J2534 (raw CAN)' for that.",
                 theme::warning,
             )

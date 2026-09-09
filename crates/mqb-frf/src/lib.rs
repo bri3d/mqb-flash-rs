@@ -64,20 +64,18 @@ mod tests {
 
     #[test]
     fn decrypt_empty() {
-        // Edge case: empty input
         let result = decrypt_frf(&[]);
         assert!(result.is_empty());
     }
 
     #[test]
     fn decrypt_roundtrip_deterministic() {
-        // Encrypting twice with different seeds gives different results — the
-        // cipher is a stream cipher, so just verify it's deterministic.
+        // Same input yields the same output.
         let input = b"Hello, FRF!";
         let out1 = decrypt_frf(input);
         let out2 = decrypt_frf(input);
         assert_eq!(out1, out2);
-        // The output should differ from the input (actually decrypting)
+        // Output differs from input.
         assert_ne!(out1.as_slice(), input.as_slice());
     }
 }

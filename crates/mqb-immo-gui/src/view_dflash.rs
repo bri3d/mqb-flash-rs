@@ -1,10 +1,9 @@
-//! The DFlash tab: decrypt an NVRAM image, read it, and write an edited
-//! immobilizer record back.
+//! DFlash tab: decrypt an NVRAM image, inspect it, write an edited immobilizer
+//! record back.
 //!
-//! Two layers of CRC and one layer of Hitag2 stand between an edit and a valid
-//! image, and the tool fixes all three. An edit is only ever written back after
-//! it has been re-read from the staged bytes and confirmed, so a failure leaves
-//! the loaded image untouched.
+//! Saving recomputes both CRC layers and the Hitag2 ciphertext. An edit is
+//! written only after re-reading the staged bytes and an explicit confirmation;
+//! a failure leaves the loaded image untouched.
 
 use iced::widget::{button, checkbox, column, row, text, text_input, Column, Space};
 use iced::{Alignment, Element, Length};
@@ -28,8 +27,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
 
     let Some(dump) = state.target.dump.as_ref() else {
         col = col.push(coloured(
-            "Choose a DFlash image above. The 'DFlash dump' source is the one this tab works \
-             with — a record or hand-entered fields carry no image to edit.",
+            "Choose a DFlash image above. This tab needs the 'DFlash dump' source; a record or \
+             manual fields carry no image to edit.",
             theme::muted,
         ));
         return col.into();
@@ -56,15 +55,13 @@ fn image_summary(dump: &Dump) -> Element<'_, Message> {
                 GenerationSource::PageHeaderConfirmed => {
                     "page header, confirmed by the record CRCs"
                 }
-                GenerationSource::PageHeaderDisputed { .. } => {
-                    "page header — the record CRCs disagree"
-                }
+                GenerationSource::PageHeaderDisputed { .. } => "page header; record CRCs disagree",
                 GenerationSource::PageHeader => "page header",
                 GenerationSource::BruteForced => "recovered from the record CRCs",
             };
             format!("0x{:08X}  ({source})", g.value)
         }
-        None => "not recoverable — records cannot be validated or rewritten".into(),
+        None => "not recoverable; records cannot be validated or rewritten".into(),
     };
 
     group(
@@ -79,7 +76,7 @@ fn image_summary(dump: &Dump) -> Element<'_, Message> {
     )
 }
 
-/// Every live channel, with what each CRC layer says about it.
+/// Every live channel with its CRC status.
 fn channel_table<'a>(state: &'a State, dump: &'a Dump) -> Element<'a, Message> {
     let keys = state.target.keys;
     let header = row![
@@ -142,8 +139,8 @@ fn channel_table<'a>(state: &'a State, dump: &'a Dump) -> Element<'a, Message> {
     }
     if keys.is_none() {
         col = col.push(coloured(
-            "Without the Device ID the encrypted channels — the immobilizer's among them — show \
-             as ciphertext.",
+            "Without the Device ID, encrypted channels (including the immobilizer's) show as \
+             ciphertext.",
             theme::warning,
         ));
     }
@@ -171,14 +168,14 @@ fn channel_picker(state: &State) -> Element<'_, Message> {
         let valid = survey.valid_channels();
         if valid.is_empty() {
             col = col.push(coloured(
-                "None of channels 6, 7 or 8 decrypted — check the Device ID.",
+                "None of channels 6, 7 or 8 decrypted. Check the Device ID.",
                 theme::danger,
             ));
         } else if !survey.copies_agree() {
             col = col.push(coloured(
                 format!(
-                    "The three copies do not agree: channel(s) {} differ. The firmware votes \
-                     between them, so this image is inconsistent.",
+                    "Copies disagree: channel(s) {} differ. The firmware votes between them; \
+                     this image is inconsistent.",
                     survey
                         .disagreeing_channels()
                         .iter()
@@ -328,8 +325,8 @@ fn editor(state: &State) -> Element<'_, Message> {
     }
 
     col = col.push(coloured(
-        "Fields not edited here — the write counters, noRndOld, bLock, bInhAcsMem and the flag \
-         byte — are carried through byte for byte. Both CCITT CRCs are recomputed on save.",
+        "Write counters, noRndOld, bLock, bInhAcsMem and the flag byte are carried through \
+         unchanged. Both CCITT CRCs are recomputed on save.",
         theme::muted,
     ));
 
@@ -351,17 +348,16 @@ fn save_panel(state: &State) -> Element<'_, Message> {
     let mut col: Column<Message> = column![text("Save").size(15)].spacing(8);
 
     col = col.push(coloured(
-        "Saving rewrites the immobilizer record in all three of channels 6, 7 and 8 — the \
-         firmware votes between them, so leaving one behind would produce an image it \
-         disagrees with. The Hitag2 ciphertext, the record CRC and both CCITT CRCs are \
-         recomputed; every other channel is left untouched.",
+        "Saving rewrites the record in all three of channels 6, 7 and 8, because the firmware \
+         votes between them. Hitag2 ciphertext, record CRC and both CCITT CRCs are recomputed. \
+         Other channels are untouched.",
         theme::muted,
     ));
 
     if !has_generation {
         col = col.push(coloured(
-            "The flash generation counter could not be recovered from this image, so no record \
-             CRC can be recomputed and nothing can be written back.",
+            "Flash generation counter not recoverable from this image; record CRCs cannot be \
+             recomputed, so nothing can be written back.",
             theme::danger,
         ));
     }
@@ -402,13 +398,13 @@ fn cell<'a>(body: impl Into<String>, width: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// Kept for the hex helper's use in this module's field rendering.
+/// Keeps the `hex` import used.
 #[allow(dead_code)]
 fn unused_hex(bytes: &[u8]) -> String {
     hex(bytes)
 }
 
-/// Spacer used when a panel needs separating.
+/// Panel spacer.
 #[allow(dead_code)]
 fn spacer<'a>() -> Element<'a, Message> {
     Space::new().height(6.0).into()

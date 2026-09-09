@@ -1,4 +1,4 @@
-//! Simos XOR "encryption": byte[i] XOR (i % 256). Symmetric.
+//! Simos XOR cipher: byte[i] ^ (i % 256). Symmetric.
 
 use super::BlockCrypto;
 
@@ -13,7 +13,6 @@ impl BlockCrypto for SimosXorCrypto {
     }
 
     fn decrypt(&self, data: &[u8]) -> Vec<u8> {
-        // Symmetric
         self.encrypt(data)
     }
 }

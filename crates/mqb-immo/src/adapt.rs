@@ -1,27 +1,24 @@
-//! Moving an immobilizer identity onto an ECU over the wire.
-//! Moving an immobilizer identity onto an ECU over the wire.
+//! Moving an immobilizer identity onto an ECU.
 //!
-//! The download service ([`crate::diag`]) rewrites most of the immobilizer
-//! record — VIN, `noKeySecu`, `idxTun`, flags, `ctDatBasFazit` — but has **no
-//! slot for `noKeyMst`**. Instead the flags leave the ECU in `stStatFct` 4,
-//! where `ImoComAuth` *learns* `noKeyMst` from whatever master answers it: the
-//! value implied by an accepted reply is latched on the first exchange and, if
-//! it repeats on the second, committed together with `stStatFct = 2`.
+//! The download service ([`crate::diag`]) rewrites VIN, `noKeySecu`, `idxTun`,
+//! flags and `ctDatBasFazit`, but has no slot for `noKeyMst`. The flags leave
+//! the ECU in `stStatFct` 4, where `ImoComAuth` learns `noKeyMst` from the
+//! master: the value implied by an accepted reply is latched on the first
+//! exchange and committed with `stStatFct = 2` if it repeats on the second.
 //!
-//! So adapting ECU B into car A is two steps on one bus:
+//! Adapting ECU B into car A:
 //!
-//! 1. a **download** transplanting A's record into B, keyed with B's *current*
-//!    `noKeySecu`; and
-//! 2. a **learn**, in which some master hands over A's `noKeyMst`.
+//! 1. Download A's record into B, encrypted under B's current `noKeySecu`.
+//! 2. Learn: a master supplies A's `noKeyMst`.
 //!
-//! Step 2 is deliberately separate: a tester behind the vehicle gateway cannot
-//! see CAN `0x010`/`0x011` and so cannot play the master, and there the car's
-//! own cluster completes the learn on the next ignition cycle.
-//! [`crate::auth::ImmoMaster`] is only needed on the powertrain bus directly.
+//! Step 2 is separate because a tester behind the gateway cannot see CAN
+//! `0x010`/`0x011`; there the car's cluster completes the learn on the next
+//! ignition cycle. [`crate::auth::ImmoMaster`] is only needed directly on the
+//! powertrain bus.
 //!
-//! What a download **cannot** move, because `node_fcn24` never writes it:
-//! `idxLab` (production data, and the master-key selector), `noKeySlave` (a
-//! platform value), `bLock` and `bInhAcsMem`.
+//! Not movable by download (`node_fcn24` never writes them): `idxLab`
+//! (production data, master-key selector), `noKeySlave` (platform value),
+//! `bLock`, `bInhAcsMem`.
 
 use crate::auth::master_key_for_idx_lab;
 use crate::diag::{
@@ -36,11 +33,11 @@ use crate::state::{
 };
 use mqb_nvcrypt::ImmoSecrets;
 
-/// Rebuild the download flags byte from a record, so a transplant carries the
-/// donor's flag set rather than a hard-coded `0x80`.
+/// Download flags byte from a record, so a transplant carries the donor's
+/// flags rather than a bare `0x80`.
 ///
-/// Bit 7 is not optional: `node_fcn24` refuses a record without it, so every
-/// download drops the ECU into adaptation mode whether or not that is wanted.
+/// Bit 7 is mandatory: `node_fcn24` refuses a record without it, so every
+/// download leaves the ECU in adaptation mode.
 pub fn download_flags(source: &ImmoSecrets) -> u8 {
     let mut flags = DOWNLOAD_FLAG_ADAPTATION;
     for (set, bit) in [
@@ -59,38 +56,38 @@ pub fn download_flags(source: &ImmoSecrets) -> u8 {
 /// A download, built and ready to send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadPlan {
-    /// The VIN the record carries.
+    /// VIN in the record.
     pub vin: String,
-    /// The `noKeySecu` being written — the donor's.
+    /// `noKeySecu` being written (the donor's).
     pub no_key_secu: [u8; 16],
-    /// The donor's `noKeyMst`. The record has no slot for it; it has to be
-    /// learned over CAN afterwards, or supplied by the car's own cluster.
+    /// Donor's `noKeyMst`. Not in the record; learned over CAN afterwards or
+    /// supplied by the car's cluster.
     pub no_key_mst: u16,
-    /// The `idxTun` / PClass being written.
+    /// `idxTun` / PClass being written.
     pub idx_tun: u8,
-    /// The flags byte, `plaintext[0x22]`.
+    /// Flags byte, `plaintext[0x22]`.
     pub flags: u8,
     pub ct_dat_bas_fazit: u8,
     pub command: DownloadCommand,
-    /// The 48-byte record before encryption.
+    /// 48-byte record before encryption.
     pub plaintext: [u8; DOWNLOAD_PLAINTEXT_LEN],
-    /// The 52-byte DID `0x2E2` value.
+    /// 52-byte DID `0x2E2` value.
     pub payload: [u8; DOWNLOAD_VALUE_LEN],
-    /// The key the payload is encrypted under — the **target's current** key,
-    /// not the one being written.
+    /// Key the payload is encrypted under: the **target's current** key, not
+    /// the one being written.
     pub encrypted_under: [u8; 16],
-    /// True when the record's identity is the target's own, i.e. this is a
-    /// PClass or VIN change rather than a transplant.
+    /// True when the record's identity is the target's own (PClass or VIN
+    /// change, not a transplant).
     pub same_ecu: bool,
 }
 
 impl DownloadPlan {
-    /// The full `2E 02 E2 …` request bytes.
+    /// Full `2E 02 E2 ...` request bytes.
     pub fn request_frame(&self) -> Vec<u8> {
         crate::diag::wdbi_frame(crate::diag::DID_DOWNLOAD, &self.payload)
     }
 
-    /// Human-readable names of the flags this record sets.
+    /// Names of the flags set in this record.
     pub fn flag_names(&self) -> Vec<&'static str> {
         download_flag_names(self.flags)
     }
@@ -98,9 +95,9 @@ impl DownloadPlan {
 
 /// Build the download that turns `target` into `donor`.
 ///
-/// `target` is the ECU on the bench — its *current* key encrypts the request —
-/// and `donor` is the identity to move onto it. `idx_tun` and `vin` override
-/// the donor's values when given.
+/// `target` is the ECU on the bench; its current key encrypts the request.
+/// `donor` is the identity to write. `idx_tun` and `vin` override the donor's
+/// values when given.
 pub fn adapt_plan(
     target: &ImmoSecrets,
     donor: &ImmoSecrets,
@@ -137,31 +134,29 @@ pub fn adapt_plan(
     })
 }
 
-/// The download that changes only `idxTun` / PClass on one ECU.
+/// Download that changes only `idxTun` / PClass.
 ///
-/// Structurally an adaptation of an ECU onto itself: every other field is
-/// written back as it stands. Bit 7 of the flags cannot be dropped, so the ECU
-/// still lands in `stStatFct` 4 and has to be told its own `noKeyMst` again.
+/// An adaptation of the ECU onto itself; every other field is written back
+/// unchanged. Flags bit 7 cannot be dropped, so the ECU still lands in
+/// `stStatFct` 4 and must relearn its own `noKeyMst`.
 pub fn pclass_plan(ecu: &ImmoSecrets, idx_tun: u8) -> Result<DownloadPlan, DiagError> {
     adapt_plan(ecu, ecu, Some(idx_tun), None)
 }
 
-/// The download that changes only the VIN on one ECU.
-///
-/// This rewrites the *immobilizer* record only. Other NVRAM channels carrying
-/// vehicle identity are untouched.
+/// Download that changes only the VIN. Rewrites the immobilizer record only;
+/// other NVRAM channels carrying vehicle identity are untouched.
 pub fn vin_plan(ecu: &ImmoSecrets, vin: &str) -> Result<DownloadPlan, DiagError> {
     adapt_plan(ecu, ecu, None, Some(vin))
 }
 
 // ── Preflight ─────────────────────────────────────────────────────────────────
 
-/// How much a preflight finding matters.
+/// Preflight finding level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreflightLevel {
-    /// The download would fail, or would succeed and leave a useless ECU.
+    /// The download would fail, or succeed and leave a non-starting ECU.
     Blocker,
-    /// Worth knowing before committing, but not disqualifying.
+    /// Not disqualifying.
     Warning,
 }
 
@@ -188,11 +183,11 @@ impl PreflightItem {
     }
 }
 
-/// Convenience view over a preflight result.
+/// Helpers over a preflight result.
 pub trait PreflightExt {
-    /// The blocking findings.
+    /// Blocking findings.
     fn blockers(&self) -> Vec<&PreflightItem>;
-    /// Whether anything blocks the download.
+    /// True if any finding is a blocker.
     fn is_blocked(&self) -> bool {
         !self.blockers().is_empty()
     }
@@ -206,11 +201,10 @@ impl PreflightExt for [PreflightItem] {
     }
 }
 
-/// Prove the ECU on the bus holds `no_key_secu`, using DID `0x2F9`.
+/// Prove the ECU on the bus holds `no_key_secu`, via DID `0x2F9`.
 ///
-/// Returns `None` when the ECU did not answer the DID or the surrounding reads
-/// are incomplete, which is different from "the key is wrong" and is reported
-/// differently.
+/// `None` when the DID or a prerequisite read is missing; distinct from a
+/// wrong key and reported differently.
 pub fn snapshot_key_proof(snapshot: &ImmoSnapshot, no_key_secu: &[u8; 16]) -> Option<bool> {
     let cks = snapshot.raw(DID_IDENTITY_CKS)?;
     let fazit = snapshot.raw(DID_FAZIT)?;
@@ -229,12 +223,12 @@ pub fn snapshot_key_proof(snapshot: &ImmoSnapshot, no_key_secu: &[u8; 16]) -> Op
     ))
 }
 
-/// Everything that would make the download fail, or make it succeed and leave a
-/// useless ECU.
+/// Findings that would make the download fail, or succeed and leave a
+/// non-starting ECU.
 ///
-/// `target` is the dump believed to belong to the ECU on the bus. `same_ecu`
-/// says the record is the target's own (a PClass or VIN change), in which case
-/// the `idxLab` comparison — about the *donor car's* cluster — does not apply.
+/// `target` is the dump believed to match the ECU on the bus. `same_ecu` marks
+/// a PClass or VIN change; the `idxLab` comparison (about the donor car's
+/// cluster) is skipped then.
 pub fn adapt_preflight(
     plan: &DownloadPlan,
     snapshot: &ImmoSnapshot,
@@ -249,10 +243,9 @@ pub fn adapt_preflight(
     let lockout = snapshot.raw(crate::state::DID_LOCKOUT).and_then(decode_2ef);
     let ext = snapshot.raw(DID_EXTENDED).and_then(decode_2ff);
 
-    // ── The key must be the one the ECU actually holds ────────────────────
+    // ── Key proof ─────────────────────────────────────────────────────────
     //
-    // A read, so unlike a trial download it proves the key without risking the
-    // wrong-attempt lockout ladder.
+    // A read, so it proves the key without risking the wrong-attempt lockout.
     match snapshot_key_proof(snapshot, &target.no_key_secu) {
         None => out.push(PreflightItem::blocker(
             "DID 0x2F9 did not answer, so the dump's noKeySecu could not be checked against the \
@@ -262,8 +255,8 @@ pub fn adapt_preflight(
         Some(false) => {
             if snapshot_key_proof(snapshot, &plan.no_key_secu) == Some(true) {
                 out.push(PreflightItem::blocker(
-                    "this ECU already holds the DONOR key — it looks adapted already. Re-run with \
-                     the dumps the other way round to undo it.",
+                    "this ECU already holds the DONOR key; it appears adapted already. Re-run \
+                     with the dumps swapped to undo it.",
                 ));
             } else {
                 out.push(PreflightItem::blocker(
@@ -274,10 +267,10 @@ pub fn adapt_preflight(
         }
     }
 
-    // ── The service's own preconditions ───────────────────────────────────
+    // ── Service preconditions ─────────────────────────────────────────────
     match bits {
         Some(b) if !b.ignition_on => out.push(PreflightItem::blocker(
-            "ignition is off — the download service refuses with error 0x14.",
+            "ignition is off; the download service refuses with error 0x14.",
         )),
         None => out.push(PreflightItem::blocker(
             "DID 0x2EE did not answer, so the ignition state could not be checked.",
@@ -298,17 +291,17 @@ pub fn adapt_preflight(
         let immo_state = ImmoState::from_raw(st.st_stat_fct);
         if immo_state.is_dead() {
             out.push(PreflightItem::blocker(format!(
-                "the ECU is in {} — the download is refused in this state.",
+                "the ECU is in {}; the download is refused in this state.",
                 immo_state.label()
             )));
         }
     }
 
-    // ── The anti-tuning interlock ─────────────────────────────────────────
+    // ── Tuning interlock ──────────────────────────────────────────────────
     //
     // CheckTuning runs after every adopt and forces stStatFct to 'B' when
-    // idxTun is absent from the variant-coded allow-list. It fails silently:
-    // the download is accepted and the car still will not start.
+    // idxTun is not in the variant-coded allow-list. The download is still
+    // accepted, so this must be caught here.
     match ext {
         None => out.push(PreflightItem::blocker(
             "DID 0x2FF did not answer, so the power-class allow-list could not be checked. \
@@ -320,7 +313,7 @@ pub fn adapt_preflight(
         )),
         Some(e) if !e.str_var_tun.contains(&plan.idx_tun) => {
             out.push(PreflightItem::blocker(format!(
-                "idxTun 0x{:02X} is not in this ECU's allow-list [{}] — CheckTuning would force \
+                "idxTun 0x{:02X} is not in this ECU's allow-list [{}]; CheckTuning would force \
                  stStatFct to 'B' and the engine would not start. Choose a value the variant \
                  coding allows.",
                 plan.idx_tun,
@@ -330,15 +323,15 @@ pub fn adapt_preflight(
         Some(_) => {}
     }
 
-    // ── Consequences worth knowing ────────────────────────────────────────
+    // ── Warnings ──────────────────────────────────────────────────────────
     //
-    // Bit 7 of the flags byte cannot be dropped, so every download leaves the
-    // ECU in adaptation mode. Until some master completes the learn the engine
-    // will not start — and a tester behind the gateway cannot be that master.
+    // Flags bit 7 cannot be dropped, so every download leaves the ECU in
+    // adaptation mode; it will not start until a master completes the learn.
+    // A tester behind the gateway cannot be that master.
     out.push(PreflightItem::warning(format!(
         "the download leaves the ECU in adaptation mode (stStatFct 4). It will not start until a \
-         master teaches it noKeyMst {:04X} — either this tool on the powertrain bus, or the car's \
-         own cluster on the next ignition cycle.",
+         master teaches it noKeyMst {:04X}: this tool on the powertrain bus, or the car's own \
+         cluster on the next ignition cycle.",
         plan.no_key_mst
     )));
 
@@ -346,8 +339,8 @@ pub fn adapt_preflight(
         let reported = reported.trim_end_matches('\0');
         if reported != target.vin {
             out.push(PreflightItem::warning(format!(
-                "the ECU reports VIN {reported} but the target dump says {} — the dump is stale, \
-                 though the key proof above still governs.",
+                "the ECU reports VIN {reported} but the target dump says {}; the dump is stale. \
+                 The key proof above still governs.",
                 target.vin
             )));
         }
@@ -357,23 +350,23 @@ pub fn adapt_preflight(
         if let Some(e) = ext {
             if e.idx_tun == plan.idx_tun && plan.vin == target.vin {
                 out.push(PreflightItem::warning(format!(
-                    "the ECU already reports idxTun 0x{:02X} and this VIN — the download would \
-                     rewrite the record to the same values and still cost a noKeyMst relearn.",
+                    "the ECU already reports idxTun 0x{:02X} and this VIN; the download would \
+                     rewrite the same values and still cost a noKeyMst relearn.",
                     e.idx_tun
                 )));
             }
         }
     } else if let Some(st) = state {
-        // idxLab selects the master key both sides hash, comes from production
-        // data, and no download can change it. If the donor car's differs, that
-        // car's cluster and this ECU can never agree.
+        // idxLab selects the master key both sides hash; production data, not
+        // changeable by download. A donor-car mismatch means that car's cluster
+        // and this ECU can never agree.
         match donor_idx_lab {
             Some(donor_lab) if donor_lab != st.idx_lab => {
                 out.push(PreflightItem::warning(format!(
                     "idxLab differs: this ECU is 0x{:02X} (master key {}), the donor car 0x{:02X} \
-                     (master key {}). idxLab is production data and is not part of the record, so \
-                     no download can change it — the donor car's cluster will never agree on a \
-                     master key with this ECU.",
+                     (master key {}). idxLab is production data outside the record, so no \
+                     download can change it; the donor car's cluster will never agree on a master \
+                     key with this ECU.",
                     st.idx_lab,
                     hex_bytes(&master_key_for_idx_lab(st.idx_lab)),
                     donor_lab,
@@ -383,7 +376,7 @@ pub fn adapt_preflight(
             Some(_) => {}
             None => out.push(PreflightItem::warning(format!(
                 "the donor car's idxLab is unknown; this ECU uses 0x{:02X} (master key {}). Read \
-                 DID 0x2ED on the donor car — if they differ, the swap cannot authenticate there.",
+                 DID 0x2ED on the donor car; if they differ, the swap cannot authenticate there.",
                 st.idx_lab,
                 hex_bytes(&master_key_for_idx_lab(st.idx_lab)),
             ))),
@@ -393,7 +386,7 @@ pub fn adapt_preflight(
     if let Some(e) = ext {
         if e.last_error != 0 {
             out.push(PreflightItem::warning(format!(
-                "the last immobilizer error was 0x{:02X} — {}.",
+                "the last immobilizer error was 0x{:02X}: {}.",
                 e.last_error,
                 crate::diag::imo_error_name(e.last_error)
             )));
@@ -474,7 +467,7 @@ mod tests {
         v
     }
 
-    /// DID 0x2EE. 0x04 / 0xFC is the fully healthy released reading.
+    /// DID 0x2EE. 0x04 / 0xFC is the healthy released reading.
     fn p2ee(b0: u8, b1: u8) -> Vec<u8> {
         let mut v = vec![0u8; 10];
         v[0] = b0;
@@ -485,7 +478,7 @@ mod tests {
     /// DID 0x2FF, nineteen bytes.
     fn p2ff(idx_tun: u8, allow: [u8; 5], last_error: u8) -> Vec<u8> {
         let mut v = vec![0u8; 19];
-        v[0] = 0x53; // 'S' — a production ECU
+        v[0] = 0x53; // 'S', production ECU
         v[9] = idx_tun;
         v[10..15].copy_from_slice(&allow);
         v[15..18].copy_from_slice(&[0x08, 0x02, 0x00]);
@@ -493,7 +486,7 @@ mod tests {
         v
     }
 
-    /// A synthetic ECU: the DIDs it answers, and the key it actually holds.
+    /// Synthetic ECU: the DIDs it answers and the key it holds.
     struct Ecu {
         key: [u8; 16],
         vin: String,
@@ -532,8 +525,7 @@ mod tests {
                 dids.insert(DID_EXTENDED, self.extended.clone());
             }
             if self.answers_2f9 {
-                // The ECU signs whatever it just reported, under the key it
-                // really holds — which is what makes this a proof of the key.
+                // The ECU signs what it just reported under the key it holds.
                 let cks = identity_checksum(
                     &self.key,
                     &FAZIT,
@@ -563,10 +555,9 @@ mod tests {
         items.blockers().iter().map(|i| i.message.clone()).collect()
     }
 
-    /// The transplant record must carry the donor's whole identity and be
-    /// encrypted under the **target's** key. Getting that backwards is the one
-    /// mistake the ECU cannot report: the record fails its CRC and the attempt
-    /// walks the lockout ladder.
+    /// The transplant record carries the donor's identity and is encrypted
+    /// under the target's key. Reversed, the record fails its CRC and the
+    /// attempt arms the lockout.
     #[test]
     fn adapt_plan_carries_the_donor_and_is_keyed_by_the_target() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -594,7 +585,7 @@ mod tests {
         assert_eq!(plan.request_frame().len(), 55);
     }
 
-    /// The donor's flag set travels with the record, not just a bare 0x80.
+    /// The donor's flags travel with the record, not a bare 0x80.
     #[test]
     fn download_flags_carry_the_donors_flags() {
         let mut d = donor();
@@ -608,8 +599,8 @@ mod tests {
         assert!(plan.flag_names().contains(&"bLimModEna"));
     }
 
-    /// A PClass change moves idxTun and nothing else, but still cannot drop the
-    /// adaptation bit — so it still costs a noKeyMst relearn.
+    /// A PClass change moves only idxTun but still carries the adaptation
+    /// bit, so it costs a noKeyMst relearn.
     #[test]
     fn pclass_plan_changes_only_idx_tun() {
         let t = target();
@@ -623,7 +614,7 @@ mod tests {
         assert_ne!(plan.flags & DOWNLOAD_FLAG_ADAPTATION, 0);
     }
 
-    /// A VIN change likewise leaves the identity alone.
+    /// A VIN change leaves the identity alone.
     #[test]
     fn vin_plan_changes_only_the_vin() {
         let plan = vin_plan(&target(), DONOR_VIN).unwrap();
@@ -638,8 +629,8 @@ mod tests {
         assert!(vin_plan(&target(), "TOO SHORT").is_err());
     }
 
-    /// A healthy ECU holding the target key clears every blocker — but always
-    /// carries the adaptation-mode warning, because no download can avoid it.
+    /// A healthy ECU holding the target key has no blockers, but always the
+    /// adaptation-mode warning.
     #[test]
     fn a_healthy_ecu_has_no_blockers() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -657,13 +648,12 @@ mod tests {
         );
     }
 
-    /// The key proof is what stands between a typo and a lockout, so each way
-    /// it can fail has to be named distinctly.
+    /// Each key-proof failure mode is named distinctly.
     #[test]
     fn key_proof_gates_the_write() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
 
-        // The ECU holds a key that is neither dump's.
+        // ECU holds a key that is neither dump's.
         let stranger = Ecu {
             key: [0xAB; 16],
             ..Default::default()
@@ -672,7 +662,7 @@ mod tests {
             .iter()
             .any(|m| m.contains("does not match the target dump")));
 
-        // The ECU already holds the donor key: it is adapted already.
+        // ECU already holds the donor key.
         let already = Ecu {
             key: DONOR_KEY,
             ..Default::default()
@@ -681,7 +671,7 @@ mod tests {
             .iter()
             .any(|m| m.contains("already holds the DONOR key")));
 
-        // The ECU refuses DID 0x2F9: unproven, which is not the same as wrong.
+        // ECU refuses DID 0x2F9: unproven, not wrong.
         let silent = Ecu {
             answers_2f9: false,
             ..Default::default()
@@ -691,9 +681,8 @@ mod tests {
             .any(|m| m.contains("0x2F9 did not answer")));
     }
 
-    /// The anti-tuning interlock fails silently on the ECU — the download is
-    /// accepted and the car still will not start — so preflight has to catch
-    /// every way it can trip.
+    /// The ECU accepts a download that trips the tuning interlock, so
+    /// preflight must catch every way it can trip.
     #[test]
     fn the_tuning_interlock_blocks_the_write() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -714,8 +703,7 @@ mod tests {
             .iter()
             .any(|m| m.contains("all zeroes")));
 
-        // An unreadable allow-list must block too: an unchecked interlock is
-        // not the same as a passed one.
+        // An unreadable allow-list blocks too.
         let silent = Ecu {
             extended: Vec::new(),
             ..Default::default()
@@ -725,7 +713,7 @@ mod tests {
             .any(|m| m.contains("0x2FF did not answer")));
     }
 
-    /// The download service's own preconditions.
+    /// Download service preconditions.
     #[test]
     fn service_preconditions_block_the_write() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -764,8 +752,7 @@ mod tests {
         }
     }
 
-    /// `idxLab` is production data no download can change, so a mismatch means
-    /// the donor car's cluster can never agree with this ECU.
+    /// An `idxLab` mismatch warns; no download can change it.
     #[test]
     fn idx_lab_mismatch_is_a_warning_not_a_blocker() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -776,21 +763,19 @@ mod tests {
             .iter()
             .any(|i| i.message.contains("idxLab differs") && i.message.contains("never agree")));
 
-        // Not knowing it at all still deserves a word.
+        // Unknown idxLab also warns.
         let items = preflight(&Ecu::default(), &plan, None);
         assert!(items
             .iter()
             .any(|i| i.message.contains("donor car's idxLab is unknown")));
 
-        // ... but on a same-ECU write there is no donor car, so the warning
-        // would be nonsense and must not appear.
+        // Same-ECU write has no donor car; no idxLab warning.
         let pclass = pclass_plan(&target(), 0x6A).unwrap();
         let items = preflight(&Ecu::default(), &pclass, None);
         assert!(!items.iter().any(|i| i.message.contains("idxLab")));
     }
 
-    /// Rewriting a record to the values it already holds still costs a relearn,
-    /// which is worth saying before someone spends one.
+    /// Rewriting a record to its current values still costs a relearn.
     #[test]
     fn a_no_op_pclass_write_is_flagged() {
         let plan = pclass_plan(&target(), 0x6A).unwrap();
@@ -800,7 +785,7 @@ mod tests {
             .any(|i| i.message.contains("already reports idxTun")));
     }
 
-    /// A stale dump is worth mentioning, but the key proof is what decides.
+    /// A stale dump warns; the key proof decides.
     #[test]
     fn a_vin_mismatch_is_only_a_warning() {
         let plan = adapt_plan(&target(), &donor(), None, None).unwrap();
@@ -809,8 +794,7 @@ mod tests {
             ..Default::default()
         };
         let items = preflight(&other_vin, &plan, Some(IDX_LAB));
-        // The ECU signs the VIN it reported, so the key proof still holds;
-        // only the staleness warning should appear.
+        // The ECU signs the VIN it reported, so the key proof holds.
         assert!(
             !items.is_blocked(),
             "unexpected blockers: {:?}",
@@ -834,8 +818,7 @@ mod tests {
             .any(|i| i.message.contains("0x1D") && i.message.contains("download failed (CRC)")));
     }
 
-    /// The read order matters: DID 0x2F9 is refused unless services 1/3/4/9 ran
-    /// first, and every key proof above depends on it answering.
+    /// DID 0x2F9 is refused unless services 1/3/4/9 ran first.
     #[test]
     fn the_full_did_list_puts_the_prerequisites_first() {
         let cks_at = IMMO_DIDS_FULL

@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use automotive::can::{AsyncCanAdapter, Identifier};
 use automotive::isotp::{IsoTPAdapter, IsoTPConfig};
-use automotive::uds::{RoutineControlType, UDSClient};
+use automotive::uds::{NegativeResponseCode, RoutineControlType, UDSClient};
 use automotive::{StreamExt, TransportLayer};
 
 use mqb_modules::{FlashInfo, PreparedBlockData};
@@ -31,14 +31,23 @@ use mqb_sa2::Sa2Vm;
 
 use mqb_transport::Interface;
 
+use crate::preconditions::{
+    decode_precondition_list, describe_preconditions, nrc_name, ProgrammingSessionRefused,
+    UnmetPrecondition,
+};
 use crate::session::{clear_obd_dtcs, obd_clear_needs_own_device, Session};
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Error)]
 pub enum FlashError {
-    #[error("UDS negative response: service={service}, code=0x{code:02X}")]
+    #[error("UDS negative response from {service}: {} (0x{code:02X})", nrc_name(*code))]
     NegativeResponse { service: String, code: u8 },
+    /// Neither the normal programming-session request nor the SwitchPatch
+    /// fallback got the ECU into the bootloader. Carries what the ECU said
+    /// about why — see [`ProgrammingSessionRefused`].
+    #[error("{0}")]
+    ProgrammingSessionRefused(Box<ProgrammingSessionRefused>),
     #[error("Timeout waiting for ECU response")]
     Timeout,
     #[error("Interface error: {0}")]
@@ -49,12 +58,72 @@ pub enum FlashError {
     Config(String),
 }
 
+impl FlashError {
+    /// The NRC, when this is a negative response.
+    pub fn nrc(&self) -> Option<u8> {
+        match self {
+            FlashError::NegativeResponse { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// Name the service a negative response came from. `UDSClient` errors
+    /// arrive without one; call sites that know which request they sent add
+    /// it here. Every other error passes through unchanged.
+    pub fn from_service(self, service: &str) -> Self {
+        match self {
+            FlashError::NegativeResponse { code, .. } => FlashError::NegativeResponse {
+                service: service.to_owned(),
+                code,
+            },
+            other => other,
+        }
+    }
+}
+
 impl From<automotive::Error> for FlashError {
     fn from(e: automotive::Error) -> Self {
         match e {
             automotive::Error::Timeout => FlashError::Timeout,
+            automotive::Error::UDSError(automotive::uds::Error::NegativeResponse(nrc)) => {
+                FlashError::NegativeResponse {
+                    service: "UDS".to_owned(),
+                    code: nrc_to_u8(nrc),
+                }
+            }
             other => FlashError::Interface(other.to_string()),
         }
+    }
+}
+
+/// `NegativeResponseCode` carries a `NonStandard(u8)` variant, so it cannot be
+/// cast with `as`.
+fn nrc_to_u8(nrc: NegativeResponseCode) -> u8 {
+    use NegativeResponseCode as N;
+    match nrc {
+        N::GeneralReject => 0x10,
+        N::ServiceNotSupported => 0x11,
+        N::SubFunctionNotSupported => 0x12,
+        N::IncorrectMessageLengthOrInvalidFormat => 0x13,
+        N::ResponseTooLong => 0x14,
+        N::BusyRepeatRequest => 0x21,
+        N::ConditionsNotCorrect => 0x22,
+        N::RequestSequenceError => 0x24,
+        N::NoResponseFromSubnetComponent => 0x25,
+        N::FailurePreventsExecutionOfRequestedAction => 0x26,
+        N::RequestOutOfRange => 0x31,
+        N::SecurityAccessDenied => 0x33,
+        N::InvalidKey => 0x35,
+        N::ExeedNumberOfAttempts => 0x36,
+        N::RequiredTimeDelayNotExpired => 0x37,
+        N::UploadDownloadNotAccepted => 0x70,
+        N::TransferDataSuspended => 0x71,
+        N::GeneralProgrammingFailure => 0x72,
+        N::WrongBlockSequenceCounter => 0x73,
+        N::RequestCorrectlyReceivedResponsePending => 0x78,
+        N::SubFunctionNotSupportedInActiveSession => 0x7E,
+        N::ServiceNotSupportedInActiveSession => 0x7F,
+        N::NonStandard(v) => v,
     }
 }
 
@@ -75,6 +144,10 @@ pub enum ProgressUpdate {
     ReadVin { vin: String },
     /// Step 3: Checking programming precondition.
     CheckingPreconditions,
+    /// The `0x0203` precondition check named conditions the ECU will not
+    /// program under. Not fatal on its own — the programming session is
+    /// still attempted — but if that is refused, these are the reason.
+    PreconditionsUnmet(Vec<UnmetPrecondition>),
     /// Step 5: Upgrading to programming session.
     ProgrammingSession,
     /// The normal programming-session request was refused and the SwitchPatch
@@ -309,6 +382,38 @@ pub(crate) async fn run_with_transport<T: TransportLayer>(
     run_flash_sequence(&uds, transport, flash_info, blocks, opts).await
 }
 
+/// Run the programming-precondition check (`31 01 02 03`) and report what the
+/// ECU said, without failing on it.
+///
+/// Returns the unmet preconditions a positive response listed (empty = all
+/// clear) and, if the ECU refused the routine outright, the NRC it used. Only
+/// a transport-level failure (timeout, interface error) is an error here: a
+/// refusal is expected on some ECUs that go on to accept the programming
+/// session anyway, and the caller reports it if that session is refused too.
+pub(crate) async fn check_programming_preconditions<T: TransportLayer>(
+    uds: &UDSClient<'_, T>,
+) -> Result<(Vec<UnmetPrecondition>, Option<u8>), FlashError> {
+    match uds
+        .routine_control(RoutineControlType::Start, 0x0203, None)
+        .await
+    {
+        Ok(tail) => Ok((
+            decode_precondition_list(tail.as_deref().unwrap_or(&[])),
+            None,
+        )),
+        Err(e) => {
+            let e = FlashError::from(e).from_service("checkProgrammingPreconditions (31 01 02 03)");
+            match e.nrc() {
+                Some(nrc) => {
+                    tracing::warn!("Programming precondition check refused ({e}); continuing");
+                    Ok((Vec::new(), Some(nrc)))
+                }
+                None => Err(e),
+            }
+        }
+    }
+}
+
 /// Send the SwitchPatch programming-session request (`3E 10 02`) raw.
 ///
 /// This cannot go through [`UDSClient`]: a patched ASW answers with `50 02 …`,
@@ -497,11 +602,21 @@ async fn run_flash_sequence<T: TransportLayer>(
     tracing::info!(%vin, "Connected");
     send_progress(opts, ProgressUpdate::ReadVin { vin });
 
-    // 3. Check programming precondition
+    // 3. Check programming precondition. A positive answer lists the
+    //    conditions the ECU will not program under (empty = all clear). A
+    //    refusal is not fatal on its own — ECUs frequently answer
+    //    conditionsNotCorrect here and still accept the programming session —
+    //    so either way the outcome is kept to explain a refused session.
     send_progress(opts, ProgressUpdate::CheckingPreconditions);
     tracing::info!("Checking programming precondition (0x0203)");
-    uds.routine_control(RoutineControlType::Start, 0x0203, None)
-        .await?;
+    let (unmet, precondition_nrc) = check_programming_preconditions(uds).await?;
+    if !unmet.is_empty() {
+        tracing::warn!(
+            "The ECU reports unmet programming preconditions:\n{}",
+            describe_preconditions(&unmet)
+        );
+        send_progress(opts, ProgressUpdate::PreconditionsUnmet(unmet.clone()));
+    }
 
     // 4. TesterPresent before session upgrade
     uds.tester_present().await?;
@@ -512,16 +627,22 @@ async fn run_flash_sequence<T: TransportLayer>(
     send_progress(opts, ProgressUpdate::ProgrammingSession);
     tracing::info!("Upgrading to programming session");
     if let Err(e) = uds.diagnostic_session_control(0x02).await {
-        tracing::warn!("Normal programming session request failed ({e}), trying SwitchPatch");
+        let normal = FlashError::from(e).from_service("DiagnosticSessionControl (10 02)");
+        tracing::warn!("Normal programming session request failed ({normal}), trying SwitchPatch");
         match send_switchpatch(transport).await {
             Ok(()) => send_progress(opts, ProgressUpdate::SwitchPatchUsed),
-            Err(fallback_err) => {
+            Err(switchpatch) => {
                 // The refusal explains why we fell back; the fallback error
-                // explains why that did not save us.
-                tracing::warn!("SwitchPatch also failed: {fallback_err}");
-                return Err(FlashError::Interface(format!(
-                    "Could not enter programming session. \
-                     Normal request: {e}. SwitchPatch fallback: {fallback_err}"
+                // explains why that did not save us; the precondition check
+                // explains what the ECU wanted.
+                tracing::warn!("SwitchPatch also failed: {switchpatch}");
+                return Err(FlashError::ProgrammingSessionRefused(Box::new(
+                    ProgrammingSessionRefused {
+                        normal,
+                        switchpatch,
+                        unmet,
+                        precondition_nrc,
+                    },
                 )));
             }
         }
@@ -1016,6 +1137,29 @@ pub async fn write_did<T: TransportLayer>(
     let uds = UDSClient::new(transport);
     uds.write_data_by_identifier(did, value).await?;
     Ok(())
+}
+
+/// Send `ECUReset` (`0x11`) with `sub_function` over an already-open transport.
+///
+/// No response is not an error: an ECU that reboots at once never gets its
+/// positive response onto the bus. [`crate::leave_bootloader`] relies on the
+/// same behaviour for the hard reset (`0x01`) out of the bootloader.
+pub async fn ecu_reset<T: TransportLayer>(
+    transport: &T,
+    sub_function: u8,
+) -> Result<(), FlashError> {
+    let uds = UDSClient::new(transport);
+    match uds.ecu_reset(sub_function).await {
+        Ok(_) => Ok(()),
+        Err(automotive::Error::Timeout) => {
+            tracing::debug!(
+                sub_function,
+                "ECUReset: no response (expected — the ECU is rebooting)"
+            );
+            Ok(())
+        }
+        Err(e) => Err(FlashError::from(e)),
+    }
 }
 
 /// Open the default (`0x03`) diagnostic session over an already-open transport.

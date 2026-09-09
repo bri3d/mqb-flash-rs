@@ -112,11 +112,9 @@ fn extract_odx_with(
             .copied()
             .ok_or_else(|| OdxError::MissingSize(data_id.clone()))?;
 
-        // The module-level LZSS10 override must be tested before the '1' arm.
-        // DQ250 is the only module that sets it, and a DSG ODX carrying
-        // ENCRYPT-COMPRESS-METHOD "11" would otherwise reach the Simos8 legacy
-        // decompressor. Python tests `is_dsg` first for the same reason
-        // (extractodx.py:114-119).
+        // Test the module-level LZSS10 override before the '1' arm: DQ250 sets it,
+        // and a DSG ODX with ENCRYPT-COMPRESS-METHOD "11" would otherwise reach the
+        // Simos8 legacy decompressor. Python tests `is_dsg` first (extractodx.py:114-119).
         let decompressed = match compression_type {
             'A' | 'a' => decompress_lzss10(&decrypted, decompressed_size),
             _ if lzss10_odx => decompress_lzss10(&decrypted, decompressed_size),

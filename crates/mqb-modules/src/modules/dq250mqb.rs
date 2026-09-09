@@ -47,7 +47,7 @@ const BINFILE_LAYOUT: &[(u8, usize)] = &[(2, 0x000000), (3, 0x050000), (4, 0x030
 const BLOCK_NAME_TO_NUMBER: &[(&str, u8)] = &[("DRIVER", 2), ("ASW", 3), ("CAL", 4)];
 
 pub static DQ250_FLASH_INFO: FlashInfo = FlashInfo {
-    base_addresses: &[], // DSG has no base address relative calculations
+    base_addresses: &[], // DSG uses no base addresses
     block_lengths: BLOCK_LENGTHS,
     sa2_script: SA2_SCRIPT,
     block_names_frf: BLOCK_NAMES_FRF,
@@ -62,7 +62,7 @@ pub static DQ250_FLASH_INFO: FlashInfo = FlashInfo {
     project_name: "F",
     crypto: &DSG_CRYPTO,
     block_name_to_number: BLOCK_NAME_TO_NUMBER,
-    checksum_block_location: &[], // No checksum block locations for DSG
+    checksum_block_location: &[], // DSG checksum has no header location
     patch_info: None,
     checksum_kind: ChecksumKind::Dsg,
     lzss10_odx: true,

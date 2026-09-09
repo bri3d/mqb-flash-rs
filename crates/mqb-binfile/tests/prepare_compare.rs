@@ -1,6 +1,6 @@
 //! Compare Rust compress+encrypt output against Python VW_Flash reference.
 //!
-//! Requires, neither of which ships with the repo (the FRF is manufacturer
+//! Requires two inputs, neither shipped with the repo (the FRF is manufacturer
 //! firmware, and the reference files are derived from it):
 //!   1. `FL_8V0906259K__0003.frf` under ../../../frf/
 //!   2. Python reference files in ../../../compare_out/block{1..5}_python.bin

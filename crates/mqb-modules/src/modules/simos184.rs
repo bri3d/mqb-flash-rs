@@ -1,5 +1,5 @@
-//! Simos18.41 ECU flash configuration.
-//! Uses the same base_addresses and block_lengths as Simos18.10.
+//! Simos18.41 ECU flash configuration. Same base addresses and block lengths
+//! as Simos18.10.
 
 use crate::crypto::AesCrypto;
 use crate::types::{
@@ -12,7 +12,6 @@ use super::{
     BLOCK_TRANSFER_SIZES_SIMOS, BOX_CODE_LOCATION_SIMOS, CHECKSUM_BLOCK_LOCATION_SIMOS,
     SOFTWARE_VERSION_LOCATION_SIMOS,
 };
-// Same addresses and block lengths as Simos18.10
 const BASE_ADDRESSES: &[(u8, u32)] = &[
     (0, 0x80000000),
     (1, 0x80800000),

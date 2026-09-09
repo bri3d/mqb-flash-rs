@@ -1,9 +1,8 @@
 //! VW workshop code ("fingerprint") written to DID `0xF15A` during flashing.
+//! Port of `VW_Flash/lib/workshop_code.py` and its call sites in
+//! `simos_flash_utils.flash_bin` and `dq381_flash_utils.flash_bin`.
 //!
-//! Port of `VW_Flash/lib/workshop_code.py` plus the two call sites that build
-//! one: `simos_flash_utils.flash_bin` and `dq381_flash_utils.flash_bin`.
-//!
-//! The nine bytes are laid out as:
+//! Layout:
 //!
 //! ```text
 //! YY MM DD  AA  UU UU UU UU  CC
@@ -14,22 +13,15 @@
 //! └── BCD flash date (two-digit year, month, day)
 //! ```
 //!
-//! The point of the format is that a tool with nothing but ReadDataByIdentifier
-//! access can tell what was last flashed — no ASW patch or ReadMemory needed.
+//! Captured example (`tests/simos18_full_flash.can`): `26 03 11 1e 20 20 20 20 76`
+//! is 2026-03-11, ASW CRC `0x1e`, CAL fingerprint of four spaces, CRC `0x76`.
 //!
-//! A real code captured from hardware (`tests/simos18_full_flash.can`) is
-//! `26 03 11 1e 20 20 20 20 76`: flashed 2026-03-11, ASW CRC `0x1e`, a CAL
-//! fingerprint of four ASCII spaces, trailing CRC `0x76`.
-//!
-//! The date is a parameter rather than "now": this crate has no clock
-//! dependency, and fixture-driven tests must reproduce captured bytes exactly.
+//! The date is a parameter, not "now": no clock dependency, and fixture tests
+//! must reproduce captured bytes exactly.
 
-/// The historical hardcoded placeholder both front ends used before the real
-/// computation existed.
-///
-/// Python's `FALLBACK` default, which Python's own validity check rejects: its
-/// trailing byte is `0x3D` while the CRC8 of the first eight is `0x58`. Because
-/// `bytes[3] == 0x42 && bytes[4] == 0x04` it is also classified as "old".
+/// Python's `FALLBACK` placeholder. Fails its own validity check (trailing
+/// `0x3D`, real CRC8 `0x58`) and matches the "old" signature
+/// (`bytes[3] == 0x42 && bytes[4] == 0x04`).
 pub const FALLBACK_WORKSHOP_CODE: [u8; 9] = [0x20, 0x04, 0x20, 0x42, 0x04, 0x20, 0x42, 0xB1, 0x3D];
 
 /// Placeholder CAL ID used when no calibration block is available (DQ381
@@ -43,11 +35,8 @@ pub const CAL_ID_UNKNOWN: [u8; 4] = *b"UNKN";
 /// (`simosshared.vw_flash_fingerprint_simos`).
 const SIMOS_FINGERPRINT_RANGE: core::ops::Range<usize> = 0x7A..0x7E;
 
-/// CRC8 used throughout the workshop code (CRC-8/SMBUS: polynomial `0x07`,
-/// init `0`, no reflection, no final XOR).
-///
-/// Python ships a 256-entry table, which is exactly the byte-wise expansion of
-/// this bit loop; computing it keeps the table out of the source.
+/// CRC-8/SMBUS: polynomial `0x07`, init `0`, no reflection, no final XOR.
+/// Equivalent to Python's 256-entry table.
 pub fn crc8_hash(data: &[u8]) -> u8 {
     crc8_continue(0, data)
 }
@@ -59,12 +48,12 @@ pub fn is_valid(bytes: &[u8; 9]) -> bool {
     bytes[8] == crc8_hash(&bytes[0..8])
 }
 
-/// Returns `true` for the signature of a workshop code written by an older
-/// VW_Flash / SimosTools build (`bytes[3] == 0x42 && bytes[4] == 0x04`).
+/// Signature of a code written by an older VW_Flash / SimosTools build
+/// (`bytes[3] == 0x42 && bytes[4] == 0x04`).
 ///
-/// Python only consults this once the CRC check has already failed, so callers
-/// that want Python's `is_old` semantics must gate it on `!is_valid(bytes)`.
-/// [`WorkshopCode::from_bytes`] does exactly that.
+/// Python only consults this after the CRC check fails; gate on
+/// `!is_valid(bytes)` for the same semantics, as [`WorkshopCode::from_bytes`]
+/// does.
 pub fn is_placeholder_signature(bytes: &[u8; 9]) -> bool {
     bytes[3] == 0x42 && bytes[4] == 0x04
 }
@@ -110,13 +99,11 @@ impl FlashDate {
         ]
     }
 
-    /// Decodes the three leading BCD bytes, or `None` if they are not a
-    /// plausible date.
+    /// Decodes the three leading BCD bytes, or `None` if not a plausible date.
     ///
-    /// Two-digit years are widened to 20xx; Python leaves them as year 26,
-    /// which affects only its human-readable string. Unlike Python — which
-    /// relies on `datetime.date` raising — a day out of range for its
-    /// particular month is accepted, only one outside 1-31 is rejected.
+    /// Two-digit years widen to 20xx (Python keeps year 26, affecting only its
+    /// display string). Days are checked against 1-31 only, not the month;
+    /// Python relies on `datetime.date` raising.
     pub fn from_bcd_bytes(bytes: [u8; 3]) -> Option<Self> {
         let year = from_bcd(bytes[0])?;
         let month = from_bcd(bytes[1])?;
@@ -131,18 +118,18 @@ impl FlashDate {
 /// A decoded or freshly built VW workshop code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkshopCode {
-    /// Flash date. `None` only when the decoded date field was not valid BCD —
-    /// Python substitutes `date.today()`; this crate has no clock.
+    /// Flash date. `None` only when the decoded date field was not valid BCD
+    /// (Python substitutes `date.today()`; this crate has no clock).
     pub flash_date: Option<FlashDate>,
     /// CRC8 over the concatenated ASW blocks that were flashed.
     pub asw_checksum: u8,
     /// Four user bytes; on Simos these come from the CAL, elsewhere `NONE`.
     pub cal_id: [u8; 4],
-    /// Whether the trailing CRC checked out (always `true` for a code this
-    /// crate built).
+    /// Whether the trailing CRC checked out. Always `true` for a code built
+    /// here.
     pub is_valid: bool,
-    /// Whether the bytes carry the legacy VW_Flash / SimosTools placeholder
-    /// signature. Only ever `true` for an invalid code.
+    /// Legacy VW_Flash / SimosTools placeholder signature. Only `true` for an
+    /// invalid code.
     pub is_old: bool,
 }
 
@@ -158,17 +145,14 @@ impl WorkshopCode {
         }
     }
 
-    /// Builds the Simos flavour: CRC8 over the ASW blocks in flash order, and a
-    /// CAL ID lifted from `CAL[0x7A..0x7E]`.
-    ///
-    /// `asw_blocks` must be in flash order (ASW1, ASW2, ASW3) because the CRC is
-    /// over the concatenation. A CAL too short to hold the fingerprint field
-    /// falls back to [`CAL_ID_NONE`], as Python does when no CAL is flashed.
+    /// Simos flavour: CRC8 over the ASW blocks concatenated in flash order
+    /// (ASW1, ASW2, ASW3), CAL ID from `CAL[0x7A..0x7E]`. A CAL too short for
+    /// the fingerprint falls back to [`CAL_ID_NONE`], as Python does when no
+    /// CAL is flashed.
     pub fn for_simos(asw_blocks: &[&[u8]], cal: &[u8], flash_date: FlashDate) -> Self {
         let mut crc: u8 = 0;
         for block in asw_blocks {
-            // Chain the running CRC across blocks: identical to hashing the
-            // concatenation, without materialising it.
+            // Chaining the CRC equals hashing the concatenation.
             crc = crc8_continue(crc, block);
         }
 
@@ -180,16 +164,15 @@ impl WorkshopCode {
         Self::new(flash_date, crc, cal_id)
     }
 
-    /// Builds the DQ381 flavour: CRC8 over the ASW data, CAL ID fixed to
-    /// `NONE` (the DQ381 path never reads a fingerprint out of the CAL).
+    /// DQ381 flavour: CRC8 over the ASW data, CAL ID fixed to `NONE`.
     pub fn for_dq381(asw: &[u8], flash_date: FlashDate) -> Self {
         Self::new(flash_date, crc8_hash(asw), CAL_ID_NONE)
     }
 
     /// Decodes nine bytes read back from an ECU.
     ///
-    /// Mirrors Python: when the CRC fails, the checksum and CAL ID fields are
-    /// not trusted and are replaced with `0` and `UNKN`.
+    /// As in Python, a failed CRC replaces the checksum and CAL ID with `0`
+    /// and `UNKN`.
     pub fn from_bytes(bytes: &[u8; 9]) -> Self {
         let flash_date = FlashDate::from_bcd_bytes([bytes[0], bytes[1], bytes[2]]);
         let valid = is_valid(bytes);
@@ -214,8 +197,8 @@ impl WorkshopCode {
 
     /// Serialises to the nine bytes written to DID `0xF15A`.
     ///
-    /// A `None` date encodes as `00 00 00`, which can only arise from
-    /// [`WorkshopCode::from_bytes`] on a non-BCD date field.
+    /// A `None` date (only from [`WorkshopCode::from_bytes`] on a non-BCD
+    /// field) encodes as `00 00 00`.
     pub fn as_bytes(&self) -> [u8; 9] {
         let date = self
             .flash_date
@@ -229,7 +212,7 @@ impl WorkshopCode {
         out
     }
 
-    /// Human-readable summary, in the spirit of Python's `human_readable`.
+    /// Human-readable summary, after Python's `human_readable`.
     pub fn human_readable(&self) -> String {
         let date = match self.flash_date {
             Some(d) => format!("{:04}-{:02}-{:02}", d.year, d.month, d.day),
@@ -258,13 +241,11 @@ impl WorkshopCode {
     }
 }
 
-/// Continues a CRC8 over another chunk, so multiple blocks can be hashed as
-/// though they were concatenated.
+/// Continues a CRC8 over another chunk.
 fn crc8_continue(mut crc: u8, data: &[u8]) -> u8 {
     for &byte in data {
         crc ^= byte;
         for _ in 0..8 {
-            // Shifting the MSB out is what selects the polynomial feedback.
             crc = if crc & 0x80 != 0 {
                 (crc << 1) ^ 0x07
             } else {
@@ -279,8 +260,8 @@ fn crc8_continue(mut crc: u8, data: &[u8]) -> u8 {
 mod tests {
     use super::*;
 
-    /// The nine bytes captured from a real Simos18 flash session
-    /// (`tests/simos18_full_flash.can`, request `2e f1 5a …`).
+    /// Captured from a real Simos18 flash session
+    /// (`tests/simos18_full_flash.can`, request `2e f1 5a ...`).
     const CAPTURED: [u8; 9] = [0x26, 0x03, 0x11, 0x1E, 0x20, 0x20, 0x20, 0x20, 0x76];
 
     #[test]

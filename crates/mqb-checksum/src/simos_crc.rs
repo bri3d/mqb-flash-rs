@@ -1,6 +1,6 @@
 //! Simos CRC32 — non-reflected MSB-first variant (poly 0x04C11DB7, init 0).
 //!
-//! This is NOT the same as the standard zlib CRC32
+//! Not the standard zlib CRC32.
 
 use mqb_bytes::{read_u32_le, write_u32_le};
 use mqb_modules::{ChecksumState, FlashInfo};
@@ -124,8 +124,8 @@ pub fn validate_simos<'a>(
 /// Validate (and optionally fix) a Simos block checksum, including the
 /// secondary CBOOT_TEMP header (block 6) when the block is CBOOT.
 ///
-/// This is the correct entry point for production checksum fixing — it
-/// ensures both the primary and secondary CRC32 headers are handled.
+/// Entry point for production checksum fixing: handles both the primary and
+/// secondary CRC32 headers.
 pub fn validate_simos_block<'a>(
     flash_info: &FlashInfo,
     data: &'a [u8],

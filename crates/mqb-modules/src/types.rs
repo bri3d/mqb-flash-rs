@@ -1,20 +1,17 @@
-//! Shared data types ported from lib/constants.py.
+//! Shared data types, ported from lib/constants.py.
 
 use crate::crypto::BlockCrypto;
 
 // ── Private lookup helper ─────────────────────────────────────────────────────
 
-/// Find the value associated with `block_num` in a `(block_num, value)` table.
+/// Value for `block_num` in a `(block_num, value)` table.
 fn lookup<T: Copy>(table: &[(u8, T)], block_num: u8) -> Option<T> {
     table.iter().find(|(n, _)| *n == block_num).map(|(_, v)| *v)
 }
 
 // ── Block data ────────────────────────────────────────────────────────────────
 
-/// Which checksum algorithm the ECU uses.
-///
-/// Used by the CLI to dispatch to the correct validation function without
-/// string-based module-name matching.
+/// Checksum algorithm the ECU uses; CLI dispatch key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumKind {
     Simos,
@@ -23,36 +20,29 @@ pub enum ChecksumKind {
     Haldex,
 }
 
-/// How a block's payload is turned into the bytes that go on the wire.
-///
-/// This is per-ECU-family, not per-block, and it must agree with the
-/// `dataFormatIdentifier` nibbles the ECU is told in RequestDownload
-/// (`FlashInfo::compression_type` / `encryption_type`). Getting it wrong means
-/// the ECU's decompressor reads the payload under the wrong rules.
+/// How a block payload becomes wire bytes. Per ECU family. Must agree with the
+/// RequestDownload `dataFormatIdentifier` nibbles (`FlashInfo::compression_type`
+/// / `encryption_type`) or the ECU decompresses under the wrong rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockPrep {
-    /// LZSS-compress, then zero-pad the compressed stream up to a 16-byte
-    /// boundary, then encrypt. Simos family.
+    /// LZSS, zero-pad to a 16-byte boundary, encrypt. Simos family.
     LzssAesBlock,
-    /// LZSS-compress with **no** trailing padding, then encrypt. DQ250.
-    ///
-    /// The DSG substitution cipher is byte-wise, so block padding is not
-    /// required — and the pad bytes would be read as flag/literal data.
+    /// LZSS with no trailing padding, then encrypt. DQ250. The DSG cipher is
+    /// byte-wise, and pad bytes would be read as flag/literal data.
     LzssNone,
-    /// LZSS-compress with "exact" padding — trailing bytes are emitted as
-    /// compression commands so they do not inflate the decompressed length —
-    /// then encrypt. DQ381.
+    /// LZSS with "exact" padding (trailing bytes emitted as compression
+    /// commands so the decompressed length is unchanged), then encrypt. DQ381.
     LzssExact,
-    /// Send the block bytes verbatim; no compression at all. Haldex.
+    /// Block bytes verbatim, no compression. Haldex.
     Raw,
 }
 
-/// How the 4-byte checksum argument of the UDS `0x0202` routine is produced.
+/// Source of the 4-byte checksum argument for UDS routine `0x0202`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdsChecksumKind {
-    /// Look it up in [`FlashInfo::block_checksums`]. Simos family, DQ250.
+    /// From [`FlashInfo::block_checksums`]. Simos family, DQ250.
     Static,
-    /// zlib CRC-32 of the plain (uncompressed, checksum-corrected) block bytes,
+    /// zlib CRC-32 of the plain (uncompressed, checksum-corrected) block,
     /// big-endian. DQ381, Haldex.
     Crc32Be,
 }
@@ -86,12 +76,9 @@ pub struct PreparedBlockData {
     pub should_erase: bool,
     pub uds_checksum: [u8; 4],
     pub block_name: String,
-    /// Uncompressed size announced to the ECU in RequestDownload.
-    ///
-    /// This is **not** `block_encrypted_bytes.len()` — the ECU is told how much
-    /// data it will have after decompression. For modules with dynamic block
-    /// lengths (Haldex) it must come from the block header, not the static
-    /// `block_lengths` table, which is only a default.
+    /// Uncompressed size announced in RequestDownload. Not
+    /// `block_encrypted_bytes.len()`. For dynamic-length modules (Haldex) it
+    /// comes from the block header, not the static `block_lengths` table.
     pub announced_length: u32,
 }
 
@@ -104,14 +91,14 @@ pub enum ChecksumState {
     Failed,
 }
 
-/// A UDS Data Identifier (DID) with metadata for display.
+/// UDS Data Identifier (DID) with display metadata.
 pub struct DataRecord {
     pub address: u16,
     pub parse_type: u8,
     pub description: &'static str,
 }
 
-/// CAN identifiers for a specific ECU control module.
+/// CAN identifiers for an ECU control module.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlModuleIdentifier {
     pub rxid: u32,
@@ -124,105 +111,99 @@ pub const ECU_CONTROL_MODULE_IDENTIFIER: ControlModuleIdentifier = ControlModule
     txid: 0x7E0,
 };
 
-/// Information needed to patch an ASW block using WriteWithoutErase.
+/// Data for patching an ASW block with WriteWithoutErase.
 pub struct PatchInfo {
     pub patch_box_code: &'static str,
     pub patch_block_index: u8,
     pub patch_bytes: &'static [u8],
-    /// Returns the transfer size to use given (block_num, current_address).
+    /// Transfer size for (block_num, current_address).
     pub block_transfer_size_fn: fn(block_num: u8, address: usize) -> usize,
 }
 
-/// All flash-related configuration for a specific ECU variant.
+/// Flash configuration for one ECU variant.
 pub struct FlashInfo {
-    /// `(block_number, base_address)` pairs — absolute address in ECU memory map.
+    /// `(block_number, base_address)`: absolute address in the ECU memory map.
     pub base_addresses: &'static [(u8, u32)],
-    /// `(block_number, length_in_bytes)` pairs.
+    /// `(block_number, length_in_bytes)`.
     pub block_lengths: &'static [(u8, usize)],
-    /// The SA2 seed-key script bytecode.
+    /// SA2 seed-key script bytecode.
     pub sa2_script: &'static [u8],
-    /// `(block_number, frf_filename)` — FRF inner file names per block.
+    /// `(block_number, frf_filename)`: FRF inner file name per block.
     pub block_names_frf: &'static [(u8, &'static str)],
-    /// `(block_number, block_identifier)` — UDS block identifier per block.
+    /// `(block_number, block_identifier)`: UDS block identifier per block.
     pub block_identifiers: &'static [(u8, u8)],
-    /// `(block_number, uds_checksum_bytes)` — 4-byte UDS checksum per block.
+    /// `(block_number, uds_checksum_bytes)`: 4-byte UDS checksum per block.
     pub block_checksums: &'static [(u8, [u8; 4])],
     pub control_module_identifier: ControlModuleIdentifier,
-    /// `(block_number, (start, end))` — byte range of the software version string.
+    /// `(block_number, (start, end))`: byte range of the software version string.
     pub software_version_location: &'static [(u8, (usize, usize))],
-    /// `(block_number, (start, end))` — byte range of the box code string.
+    /// `(block_number, (start, end))`: byte range of the box code string.
     pub box_code_location: &'static [(u8, (usize, usize))],
     /// `(block_number, max_transfer_chunk_size)` for normal flashing.
     pub block_transfer_sizes: &'static [(u8, usize)],
     /// `(block_number, offset_in_full_bin_file)` for bin split/combine.
     pub binfile_layout: &'static [(u8, usize)],
-    /// Total size of the assembled full binary image.
+    /// Size of the assembled full binary image.
     pub binfile_size: usize,
-    /// Short project name prefix (e.g. `"SC8"`) used to validate block compatibility.
+    /// Project name prefix (e.g. `"SC8"`) used to validate block compatibility.
     pub project_name: &'static str,
-    /// The crypto implementation for this ECU.
+    /// Crypto implementation for this ECU.
     pub crypto: &'static dyn BlockCrypto,
-    /// `(name, block_number)` — name-to-number mapping.
+    /// `(name, block_number)`.
     pub block_name_to_number: &'static [(&'static str, u8)],
-    /// `(block_number, byte_offset)` — location of the checksum header in each block.
+    /// `(block_number, byte_offset)`: checksum header location in each block.
     pub checksum_block_location: &'static [(u8, usize)],
     pub patch_info: Option<PatchInfo>,
-    /// Which checksum algorithm this ECU uses (for CLI dispatch).
+    /// Checksum algorithm (CLI dispatch).
     pub checksum_kind: ChecksumKind,
-    /// Whether the ODX for this ECU uses LZSS10 for all blocks regardless of
-    /// the ENCRYPT-COMPRESS-METHOD field (required for DSG/DQ250).
+    /// ODX uses LZSS10 for all blocks regardless of ENCRYPT-COMPRESS-METHOD
+    /// (required for DSG/DQ250).
     pub lzss10_odx: bool,
-    /// `(block_number, header_offset)` — for modules with dynamic block lengths (Haldex),
-    /// the offset within each block's data region where the actual length is stored as u32 LE.
-    /// Empty for all other modules (static lengths only).
+    /// `(block_number, header_offset)` for dynamic-length modules (Haldex): the
+    /// actual length is a u32 LE at that offset in the block. Empty otherwise.
     pub dynamic_block_length_offsets: &'static [(u8, usize)],
 
     // ── Block-preparation policy ─────────────────────────────────────────────
-    // Every one of these six differs between the Simos family and the
-    // transmission/AWD modules. Before they existed, call sites hardcoded the
-    // Simos values, putting the wrong dataFormatIdentifier, padding and erase
-    // decision on the wire for DQ250, DQ381 and Haldex.
-    /// Compression nibble of the RequestDownload `dataFormatIdentifier`
-    /// (high nibble of the byte; `0xA` = LZSS, `0x1` = DSG LZSS, `0x0` = none).
+    // All six differ between the Simos family and the transmission/AWD modules.
+    // Call sites once hardcoded the Simos values, sending the wrong
+    // dataFormatIdentifier, padding and erase decision to DQ250/DQ381/Haldex.
+    /// Compression nibble (high) of the RequestDownload `dataFormatIdentifier`:
+    /// `0xA` = LZSS, `0x1` = DSG LZSS, `0x0` = none.
     pub compression_type: u8,
-    /// Encryption nibble of the RequestDownload `dataFormatIdentifier` (low nibble).
+    /// Encryption nibble (low) of the RequestDownload `dataFormatIdentifier`.
     pub encryption_type: u8,
-    /// How to turn raw block bytes into the wire payload. Must agree with
-    /// `compression_type` / `encryption_type`.
+    /// Raw block bytes to wire payload. Must agree with `compression_type` /
+    /// `encryption_type`.
     pub block_prep: BlockPrep,
-    /// Blocks numbered `<= no_erase_max_block` are **not** erased before download.
-    ///
-    /// `0` erases every block (Simos, DQ381). DQ250 uses `2` to protect DRIVER;
-    /// Haldex uses `1` for the same reason. Erasing a driver/bootstrap block
-    /// that the ECU expects to be intact is not recoverable over UDS.
+    /// Blocks numbered `<= no_erase_max_block` are not erased before download.
+    /// `0` erases every block (Simos, DQ381). DQ250 uses `2` and Haldex `1` to
+    /// protect DRIVER; erasing it is not recoverable over UDS.
     pub no_erase_max_block: u8,
-    /// How the UDS `0x0202` checksum argument is produced.
+    /// Source of the UDS `0x0202` checksum argument.
     pub uds_checksum_kind: UdsChecksumKind,
-    /// Default ISO-TP STmin in microseconds, used when the caller supplies no
-    /// override. Simos tolerates 400 µs; the transmission and AWD modules need 900 µs.
+    /// Default ISO-TP STmin in microseconds when the caller gives no override.
+    /// Simos tolerates 400 us; transmission and AWD modules need 900 us.
     pub default_stmin_us: u32,
-    /// Blocks that must **not** have an internal checksum computed over them.
-    ///
-    /// DQ250's DRIVER block (2) carries a different checksum mechanism that is
-    /// supplied externally — running the DSG JAMCRC over it overwrites four
-    /// bytes of real code. Haldex's DRIVER block (1) likewise has no checksum
-    /// region. Empty for every other module.
+    /// Blocks that must not have an internal checksum computed over them.
+    /// DQ250 DRIVER (2): checksum supplied externally, and the DSG JAMCRC would
+    /// overwrite four bytes of code. Haldex DRIVER (1): no checksum region.
+    /// Empty for every other module.
     pub no_internal_checksum_blocks: &'static [u8],
 }
 
 impl FlashInfo {
-    /// Look up a base address by block number.
+    /// Base address by block number.
     pub fn base_address(&self, block_num: u8) -> Option<u32> {
         lookup(self.base_addresses, block_num)
     }
 
-    /// Look up a block length by block number (static).
+    /// Static block length by block number.
     pub fn block_length(&self, block_num: u8) -> Option<usize> {
         lookup(self.block_lengths, block_num)
     }
 
-    /// Resolve the actual block length, reading it from the binary data if this
-    /// module has dynamic block lengths (Haldex). Falls back to the static length.
+    /// Actual block length: read from the block header for dynamic-length
+    /// modules (Haldex), else the static length.
     pub fn resolve_block_length(&self, block_num: u8, full_bin: &[u8]) -> Option<usize> {
         if let Some(header_offset) = lookup(self.dynamic_block_length_offsets, block_num) {
             let binfile_offset = self.binfile_offset(block_num)?;
@@ -237,52 +218,48 @@ impl FlashInfo {
         self.block_length(block_num)
     }
 
-    /// Look up the FRF filename for a block number.
+    /// FRF filename by block number.
     pub fn block_name_frf(&self, block_num: u8) -> Option<&'static str> {
         lookup(self.block_names_frf, block_num)
     }
 
-    /// Look up the UDS block identifier for a block number.
+    /// UDS block identifier by block number.
     pub fn block_identifier(&self, block_num: u8) -> Option<u8> {
         lookup(self.block_identifiers, block_num)
     }
 
-    /// Look up a UDS checksum for a block number.
+    /// UDS checksum by block number.
     pub fn block_checksum(&self, block_num: u8) -> Option<[u8; 4]> {
         lookup(self.block_checksums, block_num)
     }
 
-    /// Look up the software version byte range for a block number.
+    /// Software version byte range by block number.
     pub fn software_version_location(&self, block_num: u8) -> Option<(usize, usize)> {
         lookup(self.software_version_location, block_num)
     }
 
-    /// Look up the box code byte range for a block number.
+    /// Box code byte range by block number.
     pub fn box_code_location(&self, block_num: u8) -> Option<(usize, usize)> {
         lookup(self.box_code_location, block_num)
     }
 
-    /// Look up the transfer size for a block number.
+    /// Transfer size by block number.
     pub fn block_transfer_size(&self, block_num: u8) -> Option<usize> {
         lookup(self.block_transfer_sizes, block_num)
     }
 
-    /// Look up the binfile layout offset for a block number.
+    /// Binfile layout offset by block number.
     pub fn binfile_offset(&self, block_num: u8) -> Option<usize> {
         lookup(self.binfile_layout, block_num)
     }
 
-    /// Look up the checksum header offset for a block number.
+    /// Checksum header offset by block number.
     pub fn checksum_block_location(&self, block_num: u8) -> Option<usize> {
         lookup(self.checksum_block_location, block_num)
     }
 
-    /// Convert a block name string or digit string to a block number.
-    ///
-    /// Accepts:
-    /// - A bare integer (`"1"` → block 1)
-    /// - A logical name (`"ASW1"` / `"asw1"`) from `block_name_to_number`
-    /// - An FRF file name (`"FD_02DATA"`) from `block_names_frf`
+    /// Block number from a bare integer (`"1"`), a logical name (`"ASW1"`,
+    /// case-insensitive) or an FRF file name (`"FD_02DATA"`).
     pub fn block_to_number(&self, name: &str) -> Option<u8> {
         if let Ok(n) = name.parse::<u8>() {
             return Some(n);
@@ -291,14 +268,14 @@ impl FlashInfo {
         if let Some(&(_, n)) = self.block_name_to_number.iter().find(|(s, _)| *s == upper) {
             return Some(n);
         }
-        // Fall back to FRF names (e.g. "FD_01DATA" from ODX extraction)
+        // FRF names, e.g. "FD_01DATA" from ODX extraction.
         self.block_names_frf
             .iter()
             .find(|(_, s)| s.to_uppercase() == upper)
             .map(|(n, _)| *n)
     }
 
-    /// Convert a block number to its canonical name.
+    /// Canonical name by block number.
     pub fn block_number_to_name(&self, num: u8) -> Option<&'static str> {
         self.block_name_to_number
             .iter()
@@ -306,19 +283,17 @@ impl FlashInfo {
             .map(|(s, _)| *s)
     }
 
-    /// Whether this block must be erased before its download.
+    /// Whether this block is erased before download.
     pub fn should_erase(&self, block_num: u8) -> bool {
         block_num > self.no_erase_max_block
     }
 
-    /// The uncompressed size to announce in RequestDownload for a block whose
-    /// raw (decompressed, pre-encryption) payload is `raw_len` bytes.
+    /// Uncompressed size to announce in RequestDownload for a raw payload of
+    /// `raw_len` bytes.
     ///
-    /// For modules with dynamic block lengths the raw slice we hold *is* the
-    /// block — `blocks_from_bytes` already resolved the length from the block
-    /// header — so its length is authoritative and the static table is only a
-    /// fallback. For every other module the static table wins, which preserves
-    /// the existing behaviour for partial/individually-supplied block files.
+    /// Dynamic-length modules: `raw_len` is authoritative (`blocks_from_bytes`
+    /// already resolved it from the block header). Others: the static table
+    /// wins, preserving behaviour for partial or individually supplied blocks.
     pub fn announced_length(&self, block_num: u8, raw_len: usize) -> usize {
         if self.dynamic_block_length_offsets.is_empty() {
             self.block_length(block_num).unwrap_or(raw_len)
@@ -327,21 +302,19 @@ impl FlashInfo {
         }
     }
 
-    /// The `dataFormatIdentifier` byte sent in RequestDownload.
+    /// `dataFormatIdentifier` byte for RequestDownload.
     pub fn data_format_identifier(&self) -> u8 {
         (self.compression_type << 4) | self.encryption_type
     }
 
-    /// Whether an internal checksum may be computed over this block.
-    ///
-    /// Returns `false` for driver/bootstrap blocks whose last bytes are real
-    /// code rather than a checksum field — writing one there corrupts them.
+    /// Whether an internal checksum may be computed over this block. `false`
+    /// for driver blocks whose last bytes are code, not a checksum field.
     pub fn has_internal_checksum(&self, block_num: u8) -> bool {
         !self.no_internal_checksum_blocks.contains(&block_num)
     }
 }
 
-/// Well-known UDS Data Identifiers used across all VW ECUs.
+/// Well-known UDS Data Identifiers common to VW ECUs.
 pub static DATA_RECORDS: &[DataRecord] = &[
     DataRecord {
         address: 0xF190,

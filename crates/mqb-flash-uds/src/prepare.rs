@@ -1,10 +1,5 @@
-//! Turning raw block bytes into a [`PreparedBlockData`] ready for the wire.
-//!
-//! Every field of a `PreparedBlockData` that used to be hardcoded at the call
-//! site now comes from the module's own policy on [`FlashInfo`]. Before this
-//! existed, the CLI and GUI each built `PreparedBlockData` by hand with Simos
-//! constants — `0x0A`/`0x0A`, always-erase, LZSS with AES-block padding, and a
-//! static UDS checksum — which is wrong on three of the four supported modules:
+//! Raw block bytes to [`PreparedBlockData`]. Every wire-policy field comes
+//! from [`FlashInfo`]; the Simos defaults are wrong on three of four modules:
 //!
 //! | Module  | dataFormatIdentifier | Compression        | Erase       | UDS 0x0202 checksum |
 //! |---------|----------------------|--------------------|-------------|---------------------|
@@ -21,17 +16,16 @@ pub fn compress_and_encrypt(data: &[u8], flash_info: &FlashInfo) -> Vec<u8> {
         BlockPrep::LzssAesBlock => mqb_lzss::encode(data, mqb_lzss::Padding::AesBlock),
         BlockPrep::LzssNone => mqb_lzss::encode(data, mqb_lzss::Padding::None),
         BlockPrep::LzssExact => mqb_lzss::encode(data, mqb_lzss::Padding::Exact),
-        // Haldex is flashed verbatim. Note this is the raw payload, not a
-        // zero-length-compression encoding — the ECU is told `0x00`.
+        // Haldex is flashed verbatim; the ECU is told `0x00`.
         BlockPrep::Raw => data.to_vec(),
     };
     flash_info.crypto.encrypt(&compressed)
 }
 
-/// LZSS-compress then AES-encrypt a raw binary block.
+/// LZSS-compress (AES-block padding) then encrypt a raw block.
 ///
-/// Deprecated shape kept for callers that only have a `&dyn BlockCrypto`.
-/// Prefer [`compress_and_encrypt`], which honours the module's padding policy.
+/// Kept for callers that only have a `&dyn BlockCrypto`; prefer
+/// [`compress_and_encrypt`], which honours the module's padding policy.
 pub fn prepare_block_for_flash(data: &[u8], crypto: &dyn BlockCrypto) -> Vec<u8> {
     let compressed = mqb_lzss::encode(data, mqb_lzss::Padding::AesBlock);
     crypto.encrypt(&compressed)
@@ -42,13 +36,10 @@ pub fn prepare_patch_for_flash(data: &[u8], crypto: &dyn BlockCrypto) -> Vec<u8>
     crypto.encrypt(data)
 }
 
-/// Build a [`PreparedBlockData`] for a normal block from its raw
-/// (decompressed, checksum-corrected) bytes.
+/// Build a [`PreparedBlockData`] for a normal block.
 ///
-/// `raw` must already have had its internal checksums fixed — the UDS `0x0202`
-/// checksum for CRC-32 modules is taken over exactly these bytes, so fixing a
-/// checksum afterwards would make the two disagree and the ECU would reject the
-/// block after a full transfer.
+/// `raw` must already be checksum-corrected: on CRC-32 modules the UDS
+/// `0x0202` checksum is taken over these exact bytes.
 pub fn prepare_block(flash_info: &FlashInfo, block_num: u8, raw: &[u8]) -> PreparedBlockData {
     let uds_checksum = match flash_info.uds_checksum_kind {
         UdsChecksumKind::Static => flash_info.block_checksum(block_num).unwrap_or([0; 4]),
@@ -73,8 +64,8 @@ pub fn prepare_block(flash_info: &FlashInfo, block_num: u8, raw: &[u8]) -> Prepa
 
 /// Build a [`PreparedBlockData`] for an unlock patch block (number > 5).
 ///
-/// Patch blocks are encrypted but never compressed, never erased, and carry no
-/// UDS checksum — the patch flow ends at RequestTransferExit.
+/// Patch blocks are encrypted, not compressed, not erased, and carry no UDS
+/// checksum; the patch flow ends at RequestTransferExit.
 pub fn prepare_patch_block(flash_info: &FlashInfo, block_num: u8, raw: &[u8]) -> PreparedBlockData {
     let target_num = block_num.saturating_sub(5);
     PreparedBlockData {
@@ -173,8 +164,7 @@ mod tests {
         }
     }
 
-    /// Haldex is flashed verbatim — compression would corrupt it, because the
-    /// ECU is told `0x00` (no compression) in the dataFormatIdentifier.
+    /// Haldex is flashed verbatim; the dataFormatIdentifier says `0x00`.
     #[test]
     fn haldex_payload_is_byte_identical_to_input() {
         let raw: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
@@ -182,8 +172,7 @@ mod tests {
         assert_eq!(out, raw);
     }
 
-    /// DQ250's compressed output must not be rounded up to a 16-byte boundary.
-    /// (Guards against a silent regression back to `Padding::AesBlock`.)
+    /// DQ250's compressed output must not be padded to a 16-byte boundary.
     #[test]
     fn dq250_compression_does_not_pad_to_block_size() {
         // A payload whose LZSS output is very unlikely to land on 0x10 naturally.
@@ -221,8 +210,7 @@ mod tests {
         assert_eq!(prepare_block(&S18_FLASH_INFO, 5, &raw).uds_checksum, [0; 4]);
     }
 
-    /// Haldex announces the length of the block it actually holds, not the
-    /// static table default — the two differ on real firmware.
+    /// Haldex announces the actual block length, not the static table value.
     #[test]
     fn haldex_announces_dynamic_length() {
         // Static table says CAL is 0x333E; a real image had 0x1826.

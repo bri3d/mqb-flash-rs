@@ -1,35 +1,32 @@
-//! Parsing, decrypting and rewriting the NVRAM records in a DFlash image.
+//! Parse, decrypt and rewrite NVRAM records in a DFlash image.
 //!
-//! Simos18 emulates EEPROM in the Tricore's DFlash. The store is organised into
-//! 127 *channels*; each write appends a new record, and when a page fills the
-//! live records are copied into a freshly erased one (garbage collection),
-//! bumping a 32-bit **flash generation counter**. The latest record for a
-//! channel is therefore the one at the highest offset, and older copies of the
-//! same channel are left behind in the image.
+//! 127 channels. Each write appends a record; when a page fills, live records
+//! are copied to a fresh page and a 32-bit flash generation counter is bumped.
+//! The latest record for a channel is the one at the highest offset; older
+//! copies remain in the image.
 //!
-//! A record is framed from the end:
+//! Record framing, from the end:
 //!
 //! ```text
 //! data[length*8] | inv_crc[3] | length[1] | channel[1] | 0x46 | crc[2]
 //! ```
 //!
-//! `inv_crc` is `((crc ^ 0xFFFF) << 4)` in 24 bits — a redundant copy that makes
-//! record discovery reliable. `crc` is the **outer** record CRC ([`INIT_OUTER`])
-//! over the record's *logical* bytes followed by an 8-byte trailer carrying the
-//! generation counter. The logical size is not stored, so [`Alignment`]
-//! recovers it by trying every plausible framing.
+//! `inv_crc` is `((crc ^ 0xFFFF) << 4)` in 24 bits, used for record discovery.
+//! `crc` is the outer CRC ([`INIT_OUTER`]) over the record's logical bytes
+//! plus an 8-byte trailer carrying the generation counter. The logical size is
+//! not stored; [`Alignment`] recovers it by trying each plausible framing.
 //!
-//! Some channels carry a second, **inner** CRC ([`INIT_INNER`]) as a 2-byte
-//! little-endian prefix on the plaintext (`record_way == 1`); others do not
-//! (`record_way == 0`, which includes the immobilizer channels). Encrypted
-//! channels are XORed with the Hitag2 keystream for their channel number.
+//! `record_way == 1` channels carry an inner CRC ([`INIT_INNER`]) as a 2-byte
+//! LE prefix on the plaintext; `record_way == 0` channels (including the
+//! immobilizer channels) do not. Encrypted channels are XORed with the Hitag2
+//! keystream for their channel number.
 
 use std::collections::BTreeMap;
 
 use crate::crc::{crc16_8005, INIT_INNER, INIT_OUTER};
 use crate::hitag2::{crypt, derive_iv, derive_key};
 
-/// The record marker byte that identifies an NVRAM channel record.
+/// Marker byte of an NVRAM channel record.
 const MARKER: u8 = 0x46;
 
 /// Highest channel number the firmware uses.
@@ -38,7 +35,7 @@ const MAX_CHANNEL: u8 = 127;
 /// Records are a whole number of 8-byte FEE slots, at most 32 of them.
 const MAX_SLOTS: u8 = 32;
 
-/// The Hitag2 key/IV pair for one ECU, derived from its Device ID.
+/// Hitag2 key/IV pair for one ECU, derived from its Device ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hitag2Keys {
     pub key: [u8; 6],
@@ -86,8 +83,7 @@ impl Record {
         self.offset + self.slot_len() + 3 + 3
     }
 
-    /// The 8-byte trailer the outer CRC is computed over, after the record's
-    /// logical bytes.
+    /// The 8-byte trailer appended to the logical bytes for the outer CRC.
     fn trailer(&self, generation: u32) -> [u8; 8] {
         let g = generation.to_le_bytes();
         [
@@ -103,8 +99,8 @@ impl Record {
     }
 }
 
-/// An FEE page header record (`0xFFFE`), which carries the page sequence
-/// number. Its low 16 bits are the generation counter every record CRC uses.
+/// FEE page header record (`0xFFFE`). Carries the page sequence number, whose
+/// low 16 bits are the generation counter used by every record CRC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageHeader {
     pub offset: usize,
@@ -113,24 +109,24 @@ pub struct PageHeader {
     pub crc: u16,
     /// The 32-bit page-switch counter, stored big-endian at `data[4..8]`.
     pub seq: Option<u32>,
-    /// Whether the header's own CRC checks out against that sequence number.
+    /// Whether the header's CRC validates against that sequence number.
     pub valid: bool,
 }
 
-/// How a record's logical bytes are laid out within its FEE slots.
+/// Layout of a record's logical bytes within its FEE slots.
 ///
-/// The firmware CRCs the channel's *logical* data size, which is not stored, so
-/// the framing has to be recovered by trying each possibility against the CRC.
+/// The firmware CRCs the logical data size, which is not stored, so the framing
+/// is recovered by trying each possibility against the CRC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alignment {
-    /// Logical bytes start at the beginning of the slot; `pad` trailing bytes
-    /// are FEE padding excluded from the CRC.
+    /// Logical bytes start at the slot start; `pad` trailing bytes are FEE
+    /// padding outside the CRC.
     Left { data_size: usize, pad: usize },
-    /// Logical bytes end at the end of the slot; `skip` leading bytes are FEE
-    /// padding excluded from the CRC.
+    /// Logical bytes end at the slot end; `skip` leading bytes are FEE padding
+    /// outside the CRC.
     Right { data_size: usize, skip: usize },
-    /// The record straddles an FEE block boundary: a block-management byte is
-    /// interleaved in the image at `gap` but is not part of the CRC stream.
+    /// Record straddles an FEE block boundary: a block-management byte sits in
+    /// the image at `gap` but is not in the CRC stream.
     Split {
         data_size: usize,
         gap: usize,
@@ -139,7 +135,7 @@ pub enum Alignment {
 }
 
 impl Alignment {
-    /// Number of leading image bytes that are padding rather than payload.
+    /// Leading image bytes that are padding, not payload.
     pub fn skip(self) -> usize {
         match self {
             Alignment::Right { skip, .. } => skip,
@@ -147,7 +143,7 @@ impl Alignment {
         }
     }
 
-    /// The record's logical byte count, as CRCed by the firmware.
+    /// Logical byte count, as CRCed by the firmware.
     pub fn data_size(self) -> usize {
         match self {
             Alignment::Left { data_size, .. }
@@ -166,22 +162,20 @@ impl Alignment {
     }
 }
 
-/// What [`analyze`] worked out about one record.
+/// Result of [`analyze`] for one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordAnalysis {
-    /// The recovered framing, or `None` when the outer CRC never validated.
+    /// Recovered framing; `None` when the outer CRC never validated.
     pub alignment: Option<Alignment>,
-    /// Whether the payload had to be Hitag2-decrypted to make sense.
+    /// Whether the payload was Hitag2-decrypted.
     pub encrypted: bool,
-    /// The inner content CRC, when this channel carries one (`record_way 1`).
+    /// Inner content CRC, when the channel carries one (`record_way 1`).
     pub inner_crc: Option<u16>,
-    /// The channel's content: the plaintext payload with any inner CRC prefix
-    /// and trailing padding removed.
+    /// Plaintext payload with inner CRC prefix and trailing padding removed.
     pub content: Vec<u8>,
-    /// Trailing plaintext padding after the content, when the inner CRC pinned
-    /// the content length.
+    /// Trailing plaintext padding, when the inner CRC pinned the content length.
     pub pad: Vec<u8>,
-    /// The full plaintext payload, inner CRC prefix and padding included.
+    /// Full plaintext payload, prefix and padding included.
     pub plaintext: Vec<u8>,
 }
 
@@ -195,18 +189,17 @@ impl RecordAnalysis {
 /// Where the flash generation counter came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationSource {
-    /// Read from the `0xFFFE` page header and confirmed by brute force.
+    /// From the `0xFFFE` page header, confirmed by brute force.
     PageHeaderConfirmed,
-    /// Read from the page header; brute force disagreed. The header wins, but
-    /// something is off about the image.
+    /// From the page header; brute force disagreed. The header wins.
     PageHeaderDisputed { brute_forced: u32 },
-    /// Read from the page header; brute force could not run.
+    /// From the page header; brute force could not run.
     PageHeader,
-    /// Recovered by brute-forcing record CRCs; no usable page header.
+    /// Brute-forced from record CRCs; no usable page header.
     BruteForced,
 }
 
-/// The flash generation counter and how it was determined.
+/// Flash generation counter and how it was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation {
     pub value: u32,
@@ -214,8 +207,7 @@ pub struct Generation {
 }
 
 impl Generation {
-    /// True when the page header and the record CRCs disagree — the image is
-    /// readable but something about it is inconsistent.
+    /// True when the page header and the record CRCs disagree.
     pub fn is_disputed(self) -> bool {
         matches!(self.source, GenerationSource::PageHeaderDisputed { .. })
     }
@@ -228,42 +220,33 @@ pub enum WriteError {
     #[error("no record for channel {channel} in this image")]
     NoSuchChannel { channel: u8 },
 
-    /// The generation counter is unknown, so no outer CRC can be computed.
-    #[error("the flash generation counter is unknown, so the record CRC cannot be recomputed")]
+    /// Generation counter unknown; no outer CRC can be computed.
+    #[error("flash generation counter is unknown; record CRC cannot be recomputed")]
     UnknownGeneration,
 
-    /// The record's own outer CRC never validated, so its framing is unknown
-    /// and rewriting it would corrupt the image.
-    #[error(
-        "channel {channel}'s record CRC does not validate, so its framing is unknown; \
-         refusing to rewrite it"
-    )]
+    /// Outer CRC never validated, so the framing is unknown.
+    #[error("channel {channel} record CRC does not validate; framing unknown, not rewriting")]
     UnknownAlignment { channel: u8 },
 
-    /// Split records interleave a block-management byte, and the reference
-    /// implementation has never been exercised against one on an *encrypted*
-    /// channel, so writing one would be a guess.
-    #[error(
-        "channel {channel}'s record straddles an FEE block boundary; rewriting a split \
-         record is not supported"
-    )]
+    /// Split records interleave a block-management byte; the reference
+    /// implementation was never exercised against one on an encrypted channel.
+    #[error("channel {channel} record straddles an FEE block boundary; split rewrite unsupported")]
     SplitRecord { channel: u8 },
 
-    /// The replacement content is not the size the record holds.
-    #[error("channel {channel} holds {expected} content bytes, but {got} were supplied")]
+    /// Replacement content is not the size the record holds.
+    #[error("channel {channel} holds {expected} content bytes, got {got}")]
     WrongLength {
         channel: u8,
         expected: usize,
         got: usize,
     },
 
-    /// Decrypting an encrypted channel needs the Device ID keys.
-    #[error("channel {channel} is encrypted; rewriting it needs the ECU's Device ID")]
+    /// Encrypted channel needs the Device ID keys.
+    #[error("channel {channel} is encrypted; rewriting needs the ECU Device ID")]
     KeysRequired { channel: u8 },
 
-    /// The rewritten record did not read back as intended. The image is left
-    /// unmodified.
-    #[error("the rewritten record for channel {channel} did not read back correctly: {detail}")]
+    /// Rewritten record did not read back as intended. Image left unmodified.
+    #[error("rewritten record for channel {channel} did not read back: {detail}")]
     VerifyFailed { channel: u8, detail: String },
 }
 
@@ -275,7 +258,7 @@ pub struct Dump {
     headers: Vec<PageHeader>,
     /// Index into `records` of the newest record for each channel.
     latest: BTreeMap<u8, usize>,
-    /// How many records exist for each channel, i.e. how often it was written.
+    /// Record count per channel (write count).
     writes: BTreeMap<u8, usize>,
     generation: Option<Generation>,
 }
@@ -348,8 +331,7 @@ impl Dump {
         self.writes.get(&channel).copied().unwrap_or(0)
     }
 
-    /// Resolve the framing, decrypt if needed, and recover the content of a
-    /// record.
+    /// Resolve framing, decrypt if needed, and recover a record's content.
     pub fn analyze(&self, record: &Record, keys: Option<&Hitag2Keys>) -> RecordAnalysis {
         analyze(record, self.generation.map(|g| g.value), keys)
     }
@@ -363,12 +345,12 @@ impl Dump {
         self.latest(channel).map(|r| self.analyze(r, keys))
     }
 
-    /// Replace a channel's content, re-encrypting and fixing both CRC layers.
+    /// Replace a channel's content in place, re-encrypting and fixing both CRC
+    /// layers.
     ///
-    /// `content` must be exactly the length the existing record holds — this
-    /// rewrites a record in place and cannot change the FEE framing. The image
-    /// is only modified once the rewritten record has been read back and
-    /// verified, so a failure leaves it untouched.
+    /// `content` must match the existing record's content length; FEE framing
+    /// cannot change. The image is modified only after the rewritten record
+    /// reads back correctly.
     pub fn rewrite_channel(
         &mut self,
         channel: u8,
@@ -400,9 +382,8 @@ impl Dump {
             });
         }
 
-        // Rebuild the plaintext payload the same shape as the one we read: an
-        // inner CRC prefix only if this channel carries one, then the content,
-        // then whatever plaintext padding followed it.
+        // Rebuild the plaintext in the shape read: optional inner CRC prefix,
+        // content, then the original plaintext padding.
         let mut plaintext = Vec::with_capacity(before.plaintext.len());
         if before.inner_crc.is_some() {
             plaintext.extend_from_slice(&crc16_8005(INIT_INNER, content).to_le_bytes());
@@ -418,7 +399,7 @@ impl Dump {
             plaintext.clone()
         };
 
-        // Splice the payload back in, then recompute both CRC fields.
+        // Splice the payload in and recompute the outer CRC fields.
         let skip = alignment.skip();
         let mut slot = record.data.clone();
         slot[skip..skip + stored.len()].copy_from_slice(&stored);
@@ -433,7 +414,7 @@ impl Dump {
         let crc = crc16_8005(INIT_OUTER, &crc_input);
         let inv = ((crc as u32 ^ 0xFFFF) << 4) & 0x00FF_FFFF;
 
-        // Stage the whole edit, verify it, and only then keep it.
+        // Stage the edit, verify by re-parsing, then commit.
         let mut staged = self.data.clone();
         staged[record.offset..record.offset + slot.len()].copy_from_slice(&slot);
         staged[record.inv_crc_offset()..record.inv_crc_offset() + 3]
@@ -447,18 +428,18 @@ impl Dump {
                 .analyze_channel(channel, keys)
                 .ok_or_else(|| WriteError::VerifyFailed {
                     channel,
-                    detail: "the rewritten record could not be found again".into(),
+                    detail: "rewritten record not found on re-parse".into(),
                 })?;
         if !readback.outer_ok() {
             return Err(WriteError::VerifyFailed {
                 channel,
-                detail: "the recomputed record CRC does not validate".into(),
+                detail: "recomputed record CRC does not validate".into(),
             });
         }
         if readback.content != content {
             return Err(WriteError::VerifyFailed {
                 channel,
-                detail: "the record did not decrypt back to the requested content".into(),
+                detail: "record did not decrypt back to the requested content".into(),
             });
         }
 
@@ -551,8 +532,8 @@ pub fn find_page_headers(data: &[u8]) -> Vec<PageHeader> {
     headers
 }
 
-/// Determine the flash generation counter, cross-checking the page header
-/// against a brute-force search over the record CRCs.
+/// Determine the generation counter: page header cross-checked against a
+/// brute-force search over the record CRCs.
 fn find_generation(headers: &[PageHeader], live: &[&Record]) -> Option<Generation> {
     let from_header = headers
         .iter()
@@ -585,16 +566,15 @@ fn find_generation(headers: &[PageHeader], live: &[&Record]) -> Option<Generatio
     }
 }
 
-/// Recover the generation counter from the record CRCs alone.
+/// Recover the generation counter from record CRCs alone.
 ///
-/// The counter appears only in the CRCed trailer, so every candidate has to be
-/// tried; the one validating the most records wins, which over a real image is
-/// unambiguous because a wrong candidate would have to collide on every channel
-/// at once. A single record cannot pin it — with 65 536 candidates against a
-/// 16-bit CRC, roughly one wrong value also fits — so `None` beats a coin-flip.
+/// The counter appears only in the CRCed trailer, so all 65 536 candidates are
+/// tried; the one validating the most records wins. A single record cannot pin
+/// it (about one wrong value also fits a 16-bit CRC), so fewer than 2 hits
+/// returns `None`.
 pub fn brute_force_generation(records: &[&Record]) -> Option<u32> {
-    // Any one record may be damaged — a torn write, or an uncovered framing —
-    // so try a handful of starting points rather than letting the first decide.
+    // Any one record may be damaged (torn write, unhandled framing), so try
+    // several probe records.
     records
         .iter()
         .take(8)
@@ -604,9 +584,8 @@ pub fn brute_force_generation(records: &[&Record]) -> Option<u32> {
 fn brute_force_from_probe(probe: &Record, records: &[&Record]) -> Option<u32> {
     let slot = probe.data.len();
 
-    // The CRC runs left to right, so the state after the record's data is
-    // computed once per framing and only the 8-byte trailer is re-run per
-    // candidate. Without this the search is a few billion byte-operations.
+    // Precompute the CRC state after the data for each framing; only the
+    // 8-byte trailer is re-run per candidate.
     let mut prefixes: Vec<u16> = Vec::with_capacity(16);
     for n in (slot.saturating_sub(7)..=slot).rev() {
         prefixes.push(crc16_8005(INIT_OUTER, &probe.data[..n]));
@@ -633,13 +612,13 @@ fn brute_force_from_probe(probe: &Record, records: &[&Record]) -> Option<u32> {
         }
     }
 
-    // One record's worth of evidence is one CRC's worth: not enough.
+    // One validating record is not enough evidence.
     let (value, hits) = best?;
     (hits >= 2).then_some(value)
 }
 
-/// The cheap half of [`validate_outer_crc`]: the two single-block framings,
-/// skipping the quadratic split search. Used where a fast yes/no is enough.
+/// Cheap half of [`validate_outer_crc`]: the two single-block framings only,
+/// no split search.
 fn aligned_outer_crc(record: &Record, generation: u32) -> Option<Alignment> {
     let slot = record.data.len();
     let trailer = record.trailer(generation);
@@ -664,10 +643,10 @@ fn aligned_outer_crc(record: &Record, generation: u32) -> Option<Alignment> {
     None
 }
 
-/// Recover a record's framing by finding which one makes the outer CRC check.
+/// Recover a record's framing by finding the one whose outer CRC validates.
 pub fn validate_outer_crc(record: &Record, generation: u32) -> Option<Alignment> {
-    // Within a single FEE block the logical data is at most one slot's worth of
-    // padding shorter than the stored region, and sits at one end or the other.
+    // Single block: logical data is at most 7 bytes shorter than the slot
+    // region and sits at one end.
     if let Some(alignment) = aligned_outer_crc(record, generation) {
         return Some(alignment);
     }
@@ -680,8 +659,7 @@ pub fn validate_outer_crc(record: &Record, generation: u32) -> Option<Alignment>
         crc16_8005(INIT_OUTER, &buf) == record.crc
     };
 
-    // Straddling a block boundary: one management byte sits in the image but
-    // not in the CRC stream.
+    // Block boundary: one management byte in the image, not in the CRC stream.
     for gap in 1..slot {
         let mut seg = Vec::with_capacity(slot - 1);
         seg.extend_from_slice(&record.data[..gap]);
@@ -701,9 +679,8 @@ pub fn validate_outer_crc(record: &Record, generation: u32) -> Option<Alignment>
 
 /// Recover the content length pinned by an inner CRC prefix.
 ///
-/// The prefix covers exactly the channel's logical content, whose length is not
-/// stored anywhere, so every length is tried. `None` means this channel has no
-/// inner CRC (`record_way 0`) — or the payload is still ciphertext.
+/// The prefix covers the logical content, whose length is not stored, so every
+/// length is tried. `None`: no inner CRC (`record_way 0`), or still ciphertext.
 pub fn recover_inner_crc(payload: &[u8]) -> Option<usize> {
     if payload.len() < 2 {
         return None;
@@ -713,12 +690,9 @@ pub fn recover_inner_crc(payload: &[u8]) -> Option<usize> {
     (0..=body.len()).find(|&n| crc16_8005(INIT_INNER, &body[..n]) == prefix)
 }
 
-/// Did Hitag2 turn this ciphertext into something that looks like plaintext?
-///
-/// Channels with an inner CRC prove themselves; this heuristic only carries the
-/// `record_way 0` channels, where nothing is self-validating. Plaintext there is
-/// structured data with runs of zeroes, and the immobilizer channels start with
-/// `bAuthPreVld`, always `0xAA` or `0x55`.
+/// Heuristic for `record_way 0` channels, which have no inner CRC: plaintext
+/// there has runs of zeroes, and immobilizer records start with `bAuthPreVld`
+/// (`0xAA` or `0x55`).
 fn looks_decrypted(raw: &[u8], decrypted: &[u8]) -> bool {
     if decrypted.len() < 8 {
         return false;
@@ -741,7 +715,7 @@ pub fn analyze(
     let skip = alignment.map_or(0, Alignment::skip);
     let payload = &record.data[skip..];
 
-    // Stored plaintext with an inner CRC proves itself immediately.
+    // Plaintext with an inner CRC validates directly.
     let mut plaintext = payload.to_vec();
     let mut encrypted = false;
     let mut content_len = recover_inner_crc(payload);
@@ -769,8 +743,7 @@ pub fn analyze(
             pad: plaintext[2 + n..].to_vec(),
             plaintext,
         },
-        // record_way 0, or a channel we have no key for: the payload is the
-        // content, and there is no prefix or padding to separate out.
+        // record_way 0, or no key: the payload is the content.
         None => RecordAnalysis {
             alignment,
             encrypted,
@@ -805,14 +778,10 @@ mod tests {
         out
     }
 
-    /// A synthetic image holding the record under test plus a couple of filler
-    /// channels.
-    ///
-    /// The filler is not decoration: with 65 536 candidates against a 16-bit
-    /// CRC, one record cannot pin the generation counter. Several channels
-    /// agreeing is what makes it unambiguous.
+    /// Synthetic image: the record under test plus filler channels. The filler
+    /// is required; one record cannot pin the generation counter.
     fn synthetic(channel: u8, payload: &[u8], generation: u32) -> Vec<u8> {
-        let mut image = vec![0u8; 64]; // leading slack, so offsets are not zero
+        let mut image = vec![0u8; 64]; // leading slack so offsets are non-zero
         image.extend_from_slice(&frame(channel, payload, generation));
         for filler in [0x70u8, 0x71, 0x72] {
             image.extend_from_slice(&frame(filler, &[filler; 8], generation));
@@ -831,8 +800,6 @@ mod tests {
         assert_eq!(dump.generation().map(|g| g.value), Some(0x057D));
     }
 
-    /// The counter lives only in the CRCed trailer, so recovering it at all
-    /// depends on the brute-force search agreeing with the CRC model.
     #[test]
     fn brute_forces_the_generation_counter() {
         let payload: Vec<u8> = (0..32u8).map(|b| b.wrapping_mul(7)).collect();
@@ -844,8 +811,7 @@ mod tests {
         assert!(dump.analyze(rec, None).outer_ok());
     }
 
-    /// One record is one CRC's worth of evidence, not enough to pin a 16-bit
-    /// counter. Guessing would silently mis-frame every record in the image.
+    /// One record is not enough evidence to pin a 16-bit counter.
     #[test]
     fn a_single_record_cannot_pin_the_counter() {
         let payload: Vec<u8> = (0..24u8).collect();
@@ -858,16 +824,16 @@ mod tests {
         assert_eq!(dump.generation(), None);
     }
 
-    /// An encrypted `record_way 0` channel round-trips through a rewrite, with
-    /// both the ciphertext and the outer CRC updated.
+    /// Encrypted `record_way 0` channel round-trips through a rewrite with
+    /// ciphertext and outer CRC updated.
     #[test]
     fn rewrites_an_encrypted_record() {
         let keys = Hitag2Keys::from_device_id(&[
             0x44, 0x80, 0x05, 0x11, 0x18, 0xa0, 0x48, 0x29, 0x02, 0x0c, 0x00, 0x20,
         ]);
         let channel = 6u8;
-        // Plaintext that trips `looks_decrypted`: leading 0xAA and plenty of
-        // zeroes, exactly like a real immobilizer record.
+        // Plaintext shaped like an immobilizer record so `looks_decrypted`
+        // accepts it: leading 0xAA, many zeroes.
         let mut plain = vec![0u8; 104];
         plain[0] = 0xAA;
         plain[1..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
@@ -889,14 +855,13 @@ mod tests {
         assert_eq!(after.content, edited);
         assert!(after.encrypted);
 
-        // And the bytes on disk really did change: this is not a no-op that
-        // happens to read back the same way.
+        // Stored bytes changed.
         let rec = dump.latest(channel).unwrap();
         assert_ne!(rec.data, cipher);
     }
 
-    /// A plaintext `record_way 1` channel keeps its inner CRC prefix in step
-    /// with the new content.
+    /// Plaintext `record_way 1` channel: inner CRC prefix follows the new
+    /// content.
     #[test]
     fn rewrites_an_inner_crc_record() {
         let content = b"111SC8F0H800".to_vec();
@@ -918,27 +883,25 @@ mod tests {
         assert!(after.outer_ok());
     }
 
-    /// Content of the wrong size must be refused rather than silently
-    /// truncated: the record's FEE framing is fixed.
+    /// Wrong-size content is refused; FEE framing is fixed.
     #[test]
     fn refuses_content_of_the_wrong_size() {
         let payload: Vec<u8> = (0..24u8).collect();
         let mut dump = Dump::parse(synthetic(9, &payload, 0x057D));
         let err = dump.rewrite_channel(9, &[0u8; 4], None).unwrap_err();
         assert!(matches!(err, WriteError::WrongLength { .. }), "{err}");
-        // And nothing was written.
+        // Nothing written.
         assert_eq!(dump.latest(9).unwrap().data, payload);
     }
 
-    /// A record whose CRC does not validate has unknown framing, so it must not
-    /// be rewritten on a guess.
+    /// A record whose CRC does not validate has unknown framing and is not
+    /// rewritten.
     #[test]
     fn refuses_a_record_with_an_unrecoverable_framing() {
         let payload: Vec<u8> = (0..24u8).collect();
         let mut image = synthetic(9, &payload, 0x057D);
-        // Corrupt the payload but leave the CRC fields alone, so the record is
-        // still discoverable yet no longer validates. The filler channels keep
-        // the counter recoverable, so this exercises the per-record check.
+        // Corrupt the payload, leave the CRC fields: still discoverable, no
+        // longer validates. Filler channels keep the counter recoverable.
         image[64] ^= 0xFF;
         let mut dump = Dump::parse(image);
         assert_eq!(dump.generation().map(|g| g.value), Some(0x057D));
@@ -946,11 +909,11 @@ mod tests {
         let err = dump.rewrite_channel(9, &payload, None).unwrap_err();
         assert!(
             matches!(err, WriteError::UnknownAlignment { .. }),
-            "expected the framing check to refuse it, got: {err}"
+            "expected UnknownAlignment, got: {err}"
         );
     }
 
-    /// Superseded copies of a channel stay in the image; the newest wins.
+    /// Superseded copies stay in the image; the newest wins.
     #[test]
     fn the_newest_record_for_a_channel_wins() {
         let old: Vec<u8> = vec![0xAA; 8];

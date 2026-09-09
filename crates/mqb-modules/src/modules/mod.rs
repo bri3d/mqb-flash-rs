@@ -12,10 +12,10 @@ pub mod simos1810;
 pub mod simos184;
 pub mod simos8;
 
-/// Shared Simos block identifiers (block_number → UDS identifier).
+/// Shared Simos block identifiers (block_number, UDS identifier).
 pub const BLOCK_IDENTIFIERS_SIMOS: &[(u8, u8)] = &[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)];
 
-/// Simos UDS checksums (all zeros — internally checksummed).
+/// Simos UDS checksums: all zeros, blocks are internally checksummed.
 pub const BLOCK_CHECKSUMS_SIMOS: &[(u8, [u8; 4])] = &[
     (1, [0, 0, 0, 0]),
     (2, [0, 0, 0, 0]),
@@ -63,7 +63,7 @@ pub const CHECKSUM_BLOCK_LOCATION_SIMOS: &[(u8, usize)] = &[
     (6, 0x340), // CBOOT_temp
 ];
 
-/// Standard Simos block name → number mapping.
+/// Standard Simos block name to number mapping.
 pub const BLOCK_NAME_TO_NUMBER_SIMOS: &[(&str, u8)] = &[
     ("CBOOT", 1),
     ("ASW1", 2),

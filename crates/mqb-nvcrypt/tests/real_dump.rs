@@ -1,13 +1,9 @@
-//! End-to-end tests against a real Simos18 DFlash image.
+//! End-to-end tests against a real Simos18 DFlash image: a 96 KB DFlash read,
+//! decrypted with that ECU's Device ID, checked against the reference Python
+//! output for the same file.
 //!
-//! The unit tests build synthetic records, so they can only prove the code
-//! agrees with itself. These prove it agrees with an actual ECU: a genuine
-//! 96 KB DFlash read, decrypted with that ECU's real Device ID, checked against
-//! the values the reference Python implementation prints for the same file.
-//!
-//! The dump is not in this repository — it is a specific ECU's NVRAM, including
-//! its immobilizer keys. Every test here skips when it is absent, so a clean
-//! checkout still passes.
+//! The dump is not in the repository (it holds a real ECU's immobilizer keys).
+//! Every test skips when it is absent.
 
 use mqb_nvcrypt::dflash::{Alignment, GenerationSource};
 use mqb_nvcrypt::{
@@ -15,19 +11,19 @@ use mqb_nvcrypt::{
     IMMO_CHANNELS,
 };
 
-/// `CARGO_MANIFEST_DIR` is `.../VW_Flash_Rewrite/mqb-flash-rs/crates/mqb-nvcrypt`,
-/// so four levels up is the directory holding the sibling research repos.
+/// `CARGO_MANIFEST_DIR` is `.../VW_Flash_Rewrite/mqb-flash-rs/crates/mqb-nvcrypt`;
+/// four levels up holds the sibling research repos.
 const DUMP: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../../Simos18_NVCRYPT/PMU0_DFlash.bin"
 );
 
-/// The Device ID of the ECU the dump came from.
+/// Device ID of the ECU the dump came from.
 const DEVICE_ID: [u8; 12] = [
     0x44, 0x80, 0x05, 0x11, 0x18, 0xa0, 0x48, 0x29, 0x02, 0x0c, 0x00, 0x20,
 ];
 
-/// The identity that ECU actually holds.
+/// Identity that ECU holds.
 const VIN: &str = "3VW4T7AU6GM041367";
 const IDX_TUN: u8 = 0x88;
 const NO_KEY_MST: u16 = 0xAFBB;
@@ -35,8 +31,8 @@ const NO_KEY_SECU: [u8; 16] = [
     0x7c, 0xe4, 0x3c, 0x94, 0x45, 0x20, 0x6b, 0xf2, 0xf5, 0x9c, 0x30, 0x52, 0xcb, 0x00, 0x15, 0x0d,
 ];
 
-/// The flash generation counter, as printed by the reference tool (`7d05` is
-/// the little-endian trailer form of 0x057D).
+/// Flash generation counter as printed by the reference tool (`7d05` is the LE
+/// trailer form of 0x057D).
 const GENERATION: u32 = 0x0000_057D;
 
 fn load() -> Option<Dump> {
@@ -60,9 +56,8 @@ macro_rules! dump_or_skip {
     };
 }
 
-/// The record scanner and the generation-counter recovery, against a real
-/// image: 457 records across 84 live channels, and a counter the FFFE page
-/// header and the record CRCs both agree on.
+/// Record scanner and generation-counter recovery on the real image: 457
+/// records, 84 live channels, page header and record CRCs agreeing.
 #[test]
 fn parses_the_real_image() {
     let dump = dump_or_skip!();
@@ -70,18 +65,17 @@ fn parses_the_real_image() {
     assert_eq!(dump.records().len(), 457, "total records found");
     assert_eq!(dump.channels().len(), 84, "live channels");
 
-    let generation = dump.generation().expect("the counter must be recoverable");
+    let generation = dump.generation().expect("counter must be recoverable");
     assert_eq!(generation.value, GENERATION);
     assert_eq!(
         generation.source,
         GenerationSource::PageHeaderConfirmed,
-        "the page header and the record CRCs must agree"
+        "page header and record CRCs must agree"
     );
     assert!(!generation.is_disputed());
 
-    // Every live record's outer CRC must validate under that counter. This is
-    // the real test of the framing model: 84 channels of varying length,
-    // padding and alignment, all from one ECU.
+    // Every live record's outer CRC validates under that counter, across 84
+    // channels of varying length, padding and alignment.
     for channel in dump.channels() {
         let analysis = dump.analyze_channel(channel, Some(&keys())).unwrap();
         assert!(
@@ -91,7 +85,7 @@ fn parses_the_real_image() {
     }
 }
 
-/// Channel 6 in full, against the reference tool's output for the same record.
+/// Channel 6 against the reference tool's output.
 #[test]
 fn decrypts_the_immobilizer_record() {
     let dump = dump_or_skip!();
@@ -103,7 +97,7 @@ fn decrypts_the_immobilizer_record() {
     assert_eq!(dump.write_count(6), 4);
 
     let analysis = dump.analyze(record, Some(&keys));
-    assert!(analysis.encrypted, "the immobilizer channels are encrypted");
+    assert!(analysis.encrypted, "immobilizer channels are encrypted");
     assert_eq!(
         analysis.alignment,
         Some(Alignment::Left {
@@ -111,7 +105,7 @@ fn decrypts_the_immobilizer_record() {
             pad: 0
         })
     );
-    // record_way 0: the immobilizer channels carry no inner content CRC.
+    // record_way 0: no inner content CRC.
     assert_eq!(analysis.inner_crc, None);
     assert_eq!(analysis.content.len(), 104);
 
@@ -139,13 +133,11 @@ fn decrypts_the_immobilizer_record() {
     assert!(!immo.b_vld_chk_di());
     assert!(!immo.b_trig_fct_di());
 
-    // Re-encoding an untouched record must reproduce the decrypted bytes
-    // exactly — the property the dump editor depends on.
+    // Re-encoding an untouched record reproduces the decrypted bytes exactly.
     assert_eq!(immo.encode(), analysis.content);
 }
 
-/// All three immobilizer channels carry the same identity, which is the
-/// redundancy the firmware votes over.
+/// All three immobilizer channels carry the same identity.
 #[test]
 fn all_three_immobilizer_channels_agree() {
     let dump = dump_or_skip!();
@@ -159,10 +151,9 @@ fn all_three_immobilizer_channels_agree() {
     assert!(survey.disagreeing_channels().is_empty());
     assert_eq!(survey.first_valid().unwrap().vin(), VIN);
 
-    // The identity is byte-identical across all three, but the records are not
-    // the same shape: channel 7 is right-aligned with one leading FEE padding
-    // byte, so its payload is 103 bytes where 6 and 8 carry 104. That is
-    // exactly why only datDat may be compared.
+    // Same datDat, different record shapes: channel 7 is right-aligned with
+    // one leading FEE padding byte (103-byte payload; 6 and 8 carry 104). This
+    // is why only datDat is compared.
     let shapes: Vec<(usize, Option<Alignment>)> = IMMO_CHANNELS
         .iter()
         .map(|&c| {
@@ -202,8 +193,7 @@ fn all_three_immobilizer_channels_agree() {
     assert_eq!(found.secrets().no_key_secu, NO_KEY_SECU);
 }
 
-/// A wrong Device ID must fail loudly rather than produce a plausible-looking
-/// identity. The `datDat` CRC covers every field, so it is what catches this.
+/// A wrong Device ID yields no record; the `datDat` CRC catches it.
 #[test]
 fn a_wrong_device_id_yields_no_record() {
     let dump = dump_or_skip!();
@@ -221,9 +211,8 @@ fn a_wrong_device_id_yields_no_record() {
         .is_empty());
 }
 
-/// The write path, end to end on a real image: change the VIN in all three
-/// immobilizer channels, re-encrypt, fix all three CRC layers, and read the
-/// result back.
+/// Write path on the real image: change VIN and idxTun in all three immobilizer
+/// channels, re-encrypt, fix all CRC layers, read back.
 #[test]
 fn rewrites_the_immobilizer_identity_in_a_real_image() {
     let mut dump = dump_or_skip!();
@@ -242,8 +231,7 @@ fn rewrites_the_immobilizer_identity_in_a_real_image() {
             .unwrap_or_else(|e| panic!("rewriting channel {channel}: {e}"));
     }
 
-    // Re-parse from the bytes that would be written to disk, so this tests the
-    // saved image rather than the in-memory bookkeeping.
+    // Re-parse from the bytes that would be saved, not in-memory state.
     let reloaded = Dump::parse(dump.bytes().to_vec());
     assert_eq!(
         reloaded.generation().map(|g| g.value),
@@ -263,15 +251,14 @@ fn rewrites_the_immobilizer_identity_in_a_real_image() {
         assert_eq!(record.vin(), NEW_VIN);
         assert_eq!(record.vin_copy().as_deref(), Some(NEW_VIN));
         assert_eq!(record.idx_tun(), NEW_IDX_TUN);
-        // Untouched fields survive the round trip byte for byte.
+        // Untouched fields survive.
         assert_eq!(record.no_key_secu(), NO_KEY_SECU);
         assert_eq!(record.no_key_mst(), NO_KEY_MST);
         assert_eq!(record.ct_dat_dat(), 3);
         assert!(record.b_inh_acs_mem());
     }
 
-    // Every *other* channel in the image is untouched, and the image is still
-    // the same size — this is an in-place edit, not a rebuild.
+    // Other channels untouched; image size unchanged (in-place edit).
     assert_eq!(dump.bytes().len(), original.len());
     for channel in reloaded.channels() {
         if IMMO_CHANNELS.contains(&channel) {
@@ -286,9 +273,8 @@ fn rewrites_the_immobilizer_identity_in_a_real_image() {
     }
 }
 
-/// Writing a record back unchanged must be a byte-for-byte no-op. If it is not,
-/// the encrypt/CRC path disagrees with the firmware somewhere, and every edit
-/// would carry that error.
+/// Rewriting unchanged content is a byte-for-byte no-op; otherwise the
+/// encrypt/CRC path disagrees with the firmware.
 #[test]
 fn an_unchanged_rewrite_is_a_no_op() {
     let mut dump = dump_or_skip!();

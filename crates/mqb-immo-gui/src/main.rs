@@ -1,33 +1,23 @@
-//! mqb-immo — the Simos18 immobilizer bench tool.
+//! mqb-immo: Simos18 immobilizer bench tool.
 //!
-//! Four things, one window:
+//! Tabs:
 //!
-//! * **Live state** — read the immobilizer's status DIDs. Unauthenticated, so
-//!   it works against any ECU on the bus with no keys and no dump.
-//! * **Master emulator** — play the instrument cluster on CAN `0x010`/`0x011`
-//!   so a bench ECU releases without patching the immobilizer out.
-//! * **Identity** — write a record over UDS: a transplant, a power class, or a
-//!   VIN.
-//! * **DFlash** — decrypt an NVRAM image, inspect every channel, and write an
-//!   edited immobilizer record back.
+//! * Live state: read the immobilizer status DIDs (unauthenticated; no keys or dump needed).
+//! * Master emulator: answer the ECU on CAN `0x010`/`0x011` as the cluster would.
+//! * Identity: write a record over UDS (transplant, power class, or VIN).
+//! * DFlash: decrypt an NVRAM image, inspect channels, write an edited record back.
 //!
-//! Design rules, in priority order:
+//! Rules:
 //!
-//! * **Nothing is written that the user did not see first.** Every write shows
-//!   the plaintext record, the ciphertext, the exact request bytes and the
-//!   result of every check, and needs an explicit confirmation.
-//! * **A check that could not run says so.** An unread DID is reported as
-//!   unverified, never as a pass — the same fail-open rule the flash wizard
-//!   uses, and for the same reason: a confident wrong verdict about whether a
-//!   car will start is worse than no verdict.
-//! * **Consequences are stated before the fact, not after.** Every download
-//!   leaves the ECU in adaptation mode; an interface behind the gateway cannot
-//!   finish the job. Both are on screen before the button is live.
-//! * **Keys come from the ECU's own NVRAM.** Reading that already needs the
-//!   Hitag2 Device-ID keys, so this is bench convenience, not a bypass.
+//! * Every write shows plaintext, ciphertext, request bytes and check results,
+//!   and needs an explicit confirmation.
+//! * A check that could not run is reported as unverified, never as a pass.
+//! * Consequences (adaptation mode after a download, gateway interfaces cannot
+//!   finish the PIN step) are shown before the button is enabled.
+//! * Keys come from the ECU's own NVRAM, which already needs the Hitag2
+//!   Device-ID keys to read.
 //!
-//! Everything here is Simos18-only: the research behind it covers no other
-//! module, and [`mqb_immo::state::ImmoSupport`] enforces that.
+//! Simos18 only; [`mqb_immo::state::ImmoSupport`] enforces that.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -65,7 +55,7 @@ fn main() -> iced::Result {
 }
 
 fn subscription(_state: &state::State) -> Subscription<state::Message> {
-    // The connection task runs for the life of the application, so the device
-    // is opened and closed on demand rather than per operation.
+    // One connection task for the life of the app; the device is opened and
+    // closed on demand, not per operation.
     connection::subscription().map(state::Message::Connection)
 }

@@ -1,4 +1,4 @@
-//! mqb-flash CLI — VW/Audi ECU flash tool.
+//! mqb-flash CLI: VW/Audi ECU flash tool.
 
 mod modules;
 
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
-use mqb_flash_uds::{FlashOptions, Interface, ProgressUpdate};
+use mqb_flash_uds::{describe_preconditions, FlashOptions, Interface, ProgressUpdate};
 use mqb_modules::FlashInfo;
 
 // ── CLI argument types ────────────────────────────────────────────────────────
@@ -82,7 +82,7 @@ enum Commands {
     Flash {
         #[arg(long)]
         module: String,
-        /// Interface string: `socketcan:<ifname>`, `panda`, `j2534[:<dll>]`, or `fake:<fixture.can>`
+        /// Interface: `socketcan:<ifname>`, `panda`, `j2534[:<dll>][:<bitrate>]`, `j2534-isotp[:<dll>][:<bitrate>]`, or `fake:<fixture.can>`
         #[arg(long)]
         interface: String,
         #[arg(long = "block", value_name = "NAME:FILE")]
@@ -92,12 +92,12 @@ enum Commands {
     },
     /// Unlock ECU sample mode by flashing patch from FRF, ODX, or BIN
     Unlock {
-        /// Firmware file (.frf, .odx, or .bin — auto-detected by extension)
+        /// Firmware file (.frf, .odx, or .bin; detected by extension)
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
         module: String,
-        /// Interface string: `socketcan:<ifname>`, `panda`, `j2534[:<dll>]`, or `fake:<fixture.can>`
+        /// Interface: `socketcan:<ifname>`, `panda`, `j2534[:<dll>][:<bitrate>]`, `j2534-isotp[:<dll>][:<bitrate>]`, or `fake:<fixture.can>`
         #[arg(long)]
         interface: String,
     },
@@ -197,8 +197,7 @@ fn parse_block_args(block_args: &[String]) -> Result<HashMap<String, PathBuf>> {
 
 // ── CLI progress display ─────────────────────────────────────────────────────
 
-/// Spawn a background task that reads [`ProgressUpdate`] events and drives
-/// an indicatif multi-progress bar for the CLI.
+/// Spawn a task that renders [`ProgressUpdate`] events as indicatif bars.
 fn spawn_progress_listener() -> (
     tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
     tokio::task::JoinHandle<()>,
@@ -219,7 +218,7 @@ fn spawn_progress_listener() -> (
         );
         status.enable_steady_tick(std::time::Duration::from_millis(80));
 
-        // Transfer progress bar — created lazily per block.
+        // Transfer bar, created per block.
         let mut transfer_bar: Option<ProgressBar> = None;
 
         while let Some(update) = rx.recv().await {
@@ -236,10 +235,18 @@ fn spawn_progress_listener() -> (
                     status.set_message("Opening extended diagnostic session…");
                 }
                 ProgressUpdate::ReadVin { vin } => {
-                    status.set_message(format!("Connected — VIN: {vin}"));
+                    status.set_message(format!("Connected, VIN {vin}"));
                 }
                 ProgressUpdate::CheckingPreconditions => {
                     status.set_message("Checking programming preconditions…");
+                }
+                ProgressUpdate::PreconditionsUnmet(unmet) => {
+                    status.println(format!(
+                        "Warning: {} unmet programming precondition(s); \
+                         programming may be refused:\n{}",
+                        unmet.len(),
+                        describe_preconditions(unmet)
+                    ));
                 }
                 ProgressUpdate::SwitchPatchUsed => {
                     status.println(
@@ -308,7 +315,7 @@ fn spawn_progress_listener() -> (
                     status.set_message("Resetting ECU…");
                 }
                 ProgressUpdate::Complete => {
-                    status.finish_with_message("Flash complete!");
+                    status.finish_with_message("Flash complete");
                     break;
                 }
                 ProgressUpdate::Error(e) => {
@@ -469,9 +476,8 @@ fn cmd_checksum(module: &str, file: &Path, output: &Path, patch_cboot: bool) -> 
     for (name, block) in &blocks {
         let block_num = block.block_number;
 
-        // Blocks whose checksum is supplied externally must be passed over —
-        // DQ250's DRIVER block is 0x80E bytes of real code, and writing a
-        // JAMCRC into its last four bytes corrupts it.
+        // Skip blocks with an external checksum: DQ250's DRIVER block is
+        // 0x80E bytes of code, and writing a JAMCRC over its tail corrupts it.
         if !flash_info.has_internal_checksum(block_num) {
             println!("{name}: skipped (checksum supplied externally)");
             continue;
@@ -536,8 +542,8 @@ async fn cmd_flash(
     let interface: Interface = interface_str.parse().map_err(anyhow::Error::msg)?;
     let block_files = parse_block_args(block_args)?;
 
-    // Load every block first: the checksum pass needs to see them together
-    // (ECM3 over CAL can consult ASW1), and it must run before compression.
+    // Load every block first: the checksum pass runs before compression and
+    // ECM3 over CAL may need ASW1.
     let mut raw: HashMap<u8, Vec<u8>> = HashMap::new();
     let mut names: HashMap<u8, String> = HashMap::new();
     for (name, path) in &block_files {
@@ -550,9 +556,8 @@ async fn cmd_flash(
         names.insert(block_num, name.clone());
     }
 
-    // Correct internal checksums (and patch CBOOT if asked). Without this a
-    // modified block goes out with a stale checksum and the ECU rejects it
-    // after the whole transfer — or accepts an image it cannot boot.
+    // Fix internal checksums (and patch CBOOT if asked); a stale checksum is
+    // rejected by the ECU after the full transfer.
     let report = mqb_flash_uds::checksum_and_patch_blocks(flash_info, &mut raw, patch_cboot)
         .with_context(|| "Correcting checksums")?;
     for note in &report.notes {
@@ -566,14 +571,14 @@ async fn cmd_flash(
         } else {
             mqb_flash_uds::prepare_patch_block(flash_info, block_num, data)
         };
-        // Preserve the caller's spelling of the block name for the log.
+        // Keep the caller's block name for the log.
         if let Some(n) = names.get(&block_num) {
             prepared.block_name = n.clone();
         }
         blocks.push(prepared);
     }
 
-    // Flash in block-number order
+    // Flash in block-number order.
     blocks.sort_by_key(|b| b.block_number);
 
     let (progress_tx, progress_handle) = spawn_progress_listener();
@@ -611,10 +616,10 @@ async fn cmd_unlock(firmware_path: &Path, module: &str, interface_str: &str) -> 
         anyhow::anyhow!("Module '{module}' does not support unlock (no patch_info)")
     })?;
 
-    // Extract raw block data — auto-detect file type by extension
+    // File type is detected by extension.
     let raw_blocks = mqb_binfile::load_raw_blocks(firmware_path, flash_info)?;
 
-    // Validate box code from CAL (block 5)
+    // Validate the box code in CAL (block 5).
     let cal_bytes = raw_blocks
         .get(&5)
         .ok_or_else(|| anyhow::anyhow!("FRF does not contain CAL (block 5)"))?;
@@ -641,13 +646,12 @@ async fn cmd_unlock(firmware_path: &Path, module: &str, interface_str: &str) -> 
     }
     println!("Box code validated: {file_box_code}");
 
-    // Build blocks in unlock order: [1, 2, 3, 4, pbi+5, 5]
+    // Unlock order: 1, 2, 3, 4, patch (pbi+5), 5.
     let patch_block_num = patch_info.patch_block_index + 5;
     let normal_order: &[u8] = &[1, 2, 3, 4];
 
     let mut blocks: Vec<PreparedBlockData> = Vec::new();
 
-    // Blocks 1–4
     for &block_num in normal_order {
         let raw = raw_blocks
             .get(&block_num)
@@ -661,7 +665,6 @@ async fn cmd_unlock(firmware_path: &Path, module: &str, interface_str: &str) -> 
         blocks.push(prepared);
     }
 
-    // Patch block (pbi+5)
     let patch =
         mqb_flash_uds::prepare_patch_block(flash_info, patch_block_num, patch_info.patch_bytes);
     println!(
@@ -670,7 +673,6 @@ async fn cmd_unlock(firmware_path: &Path, module: &str, interface_str: &str) -> 
     );
     blocks.push(patch);
 
-    // CAL (block 5)
     let mut cal = mqb_flash_uds::prepare_block(flash_info, 5, cal_bytes);
     cal.boxcode = file_box_code.to_owned();
     println!(

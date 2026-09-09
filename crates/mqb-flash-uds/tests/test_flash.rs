@@ -8,8 +8,9 @@
 
 use std::path::PathBuf;
 
-use mqb_flash_uds::flash::{flash_blocks, FlashOptions};
+use mqb_flash_uds::flash::{flash_blocks, FlashError, FlashOptions, ProgressUpdate};
 use mqb_flash_uds::Interface;
+use mqb_flash_uds::UnmetPrecondition;
 use mqb_modules::modules::simos1810::S1810_FLASH_INFO;
 use mqb_modules::PreparedBlockData;
 
@@ -67,4 +68,65 @@ async fn test_simos1810_cal_flash_sequence() {
     flash_blocks(&S1810_FLASH_INFO, blocks, opts)
         .await
         .expect("flash sequence should complete without error");
+}
+
+/// When the ECU names unmet preconditions and then refuses the programming
+/// session by both routes, the error must say *why* in the ECU's own terms —
+/// not just "conditionsNotCorrect".
+#[tokio::test]
+async fn a_refused_programming_session_names_the_unmet_preconditions() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_test_writer()
+        .try_init();
+    let fixture = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/programming_session_refused.can"
+    ));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let opts = FlashOptions {
+        interface: Interface::Fake(fixture),
+        workshop_code: [0x20, 0x04, 0x20, 0x42, 0x04, 0x20, 0x42, 0xB1, 0x3D],
+        patch_cboot: false,
+        stmin_override: None,
+        progress_tx: Some(tx),
+    };
+
+    let err = flash_blocks(&S1810_FLASH_INFO, vec![synthetic_cal_block()], opts)
+        .await
+        .expect_err("the programming session is refused");
+
+    let FlashError::ProgrammingSessionRefused(refused) = &err else {
+        panic!("expected ProgrammingSessionRefused, got {err:?}");
+    };
+    assert_eq!(refused.unmet.len(), 2);
+    assert_eq!(
+        refused.unmet[0].code,
+        UnmetPrecondition::IMMOBILIZER_NOT_RELEASED
+    );
+    assert_eq!(
+        refused.unmet[1].code,
+        UnmetPrecondition::READINESS_CODE_NOT_RESET
+    );
+    assert_eq!(refused.normal.nrc(), Some(0x22));
+    assert_eq!(refused.switchpatch.nrc(), Some(0x22));
+
+    let text = err.to_string();
+    assert!(
+        text.contains("Immobilizer is not released (0x02)"),
+        "{text}"
+    );
+    assert!(text.contains("Readiness code not reset"), "{text}");
+    assert!(text.contains("conditionsNotCorrect (0x22)"), "{text}");
+
+    // The preconditions were also reported as progress, before the refusal.
+    let mut saw_unmet = false;
+    while let Ok(update) = rx.try_recv() {
+        if let ProgressUpdate::PreconditionsUnmet(unmet) = update {
+            assert_eq!(unmet.len(), 2);
+            saw_unmet = true;
+        }
+    }
+    assert!(saw_unmet, "PreconditionsUnmet progress update was not sent");
 }

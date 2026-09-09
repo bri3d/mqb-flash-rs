@@ -1,43 +1,32 @@
 //! Detecting whether a Simos ECU is already unlocked.
-//! Detecting whether a Simos ECU is already unlocked.
 //!
-//! "Unlocked" means the Customer Bootloader (CBOOT) has been patched into
-//! sample mode by [`mqb_cboot::patch_cboot`], forcing `is_sample_mode()` true
-//! and bypassing RSA signature validation.
-//!
-//! # How the detection works
+//! "Unlocked" means CBOOT has been patched into sample mode by
+//! [`mqb_cboot::patch_cboot`], bypassing RSA signature validation.
 //!
 //! A patched CBOOT reports an `X`-prefixed hardware version on DID `0xF1A3`
-//! (`VW ECU Hardware Version Number`) — typically `H13` becomes `X13`.
+//! (`H13` becomes `X13`). Only the read inside CBOOT counts: the ASW is not
+//! patched and reports the stock value. Capture (`full_flash_log/filtered.txt`):
+//! ASW answers `62 f1 a3 48 31 33` (`"H13"`) and serves `0xF197`/`0xF1AD`;
+//! CBOOT answers `62 f1 a3 58 31 33` (`"X13"`) and rejects those two with
+//! NRC `0x31`.
 //!
-//! The read is only meaningful *inside CBOOT*: the application software is not
-//! patched and always reports the stock value, so the probe must enter a
-//! programming session first. A capture (`full_flash_log/filtered.txt`) shows
-//! the ASW answering `62 f1 a3 48 31 33` (`"H13"`) and serving `0xF197` /
-//! `0xF1AD` normally, while CBOOT answers `62 f1 a3 58 31 33` (`"X13"`) and
-//! rejects those two with NRC `0x31`.
+//! SwitchPatch (`3E 10 02`) acceptance is not evidence: this tool never
+//! applies SwitchPatch, and the fallback only runs after the normal session
+//! request failed for any reason.
 //!
-//! An earlier design classified the ECU by whether it accepted `3E 10 02`
-//! (SwitchPatch). That says nothing about whether *our* unlock is present — we
-//! never apply SwitchPatch — and the fallback only runs when the normal session
-//! request already failed, which has many innocent causes.
-//!
-//! # Side effect
-//!
-//! [`probe_unlock_state`] leaves the ECU sitting in CBOOT: the engine will not
-//! run and normal diagnostics are unavailable until it is reset. A caller not
-//! going straight on to flash must call [`leave_bootloader`].
+//! Side effect: [`probe_unlock_state`] leaves the ECU in CBOOT. A caller not
+//! going on to flash must call [`leave_bootloader`].
 
-use automotive::uds::{RoutineControlType, UDSClient};
+use automotive::uds::UDSClient;
 use automotive::TransportLayer;
 
 use mqb_modules::FlashInfo;
 
-use crate::flash::FlashError;
+use crate::flash::{check_programming_preconditions, FlashError};
+use crate::preconditions::{describe_preconditions, ProgrammingSessionRefused};
 
-/// DID `0xF1A3` — VW ECU Hardware Version Number.
-///
-/// Read inside CBOOT, this is the unlock marker.
+/// DID `0xF1A3`, VW ECU Hardware Version Number. Read inside CBOOT, this is
+/// the unlock marker.
 pub const DID_HARDWARE_VERSION: u16 = 0xF1A3;
 
 /// The prefix a patched (sample-mode) CBOOT reports, e.g. `H13` -> `X13`.
@@ -46,15 +35,12 @@ const UNLOCKED_PREFIX: u8 = b'X';
 /// Whether an ECU's CBOOT has been patched into sample mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnlockState {
-    /// CBOOT reported an `X`-prefixed hardware version — the unlock is present.
+    /// CBOOT reported an `X`-prefixed hardware version.
     Unlocked,
-    /// CBOOT reported a stock hardware version — the ECU still validates
-    /// signatures and must be unlocked before modified software will boot.
+    /// CBOOT reported a stock hardware version; signatures are still checked.
     Locked,
-    /// The probe could not reach a conclusion. Carries a human-readable reason.
-    ///
-    /// Distinct from [`UnlockState::Locked`]: a failed read must never be
-    /// reported to the user as a locked ECU.
+    /// Inconclusive, with a human-readable reason. Never report a failed read
+    /// as [`UnlockState::Locked`].
     Unknown(String),
 }
 
@@ -79,17 +65,14 @@ pub struct UnlockProbe {
     pub hardware_version: Option<String>,
 }
 
-/// Classify a raw `0xF1A3` payload **as read inside CBOOT**.
-///
-/// Pure, so the classification is testable without a bus. Passing a value read
-/// outside CBOOT will produce a confidently wrong `Locked`.
+/// Classify a raw `0xF1A3` payload as read inside CBOOT. A value read outside
+/// CBOOT yields a wrong `Locked`.
 pub fn classify_hardware_version(raw: &[u8]) -> UnlockState {
     let text: String = String::from_utf8_lossy(raw).trim().to_owned();
 
     match raw.first() {
         None => UnlockState::Unknown("ECU returned an empty hardware version".into()),
         Some(&UNLOCKED_PREFIX) => UnlockState::Unlocked,
-        // Any other plausible revision string means a stock bootloader.
         // Revisions vary across hardware; only the X prefix is the marker.
         Some(&c) if c.is_ascii_alphanumeric() => UnlockState::Locked,
         Some(&c) => UnlockState::Unknown(format!(
@@ -99,19 +82,16 @@ pub fn classify_hardware_version(raw: &[u8]) -> UnlockState {
     }
 }
 
-/// Whether an unlock even applies to this module.
-///
-/// Only the Simos variants carry an unlock patch; the transmission and AWD
-/// modules have `patch_info: None` and must never be shown an unlock step.
+/// Whether an unlock applies to this module. Only Simos variants carry a
+/// patch; transmission and AWD modules have `patch_info: None`.
 pub fn supports_unlock(flash_info: &FlashInfo) -> bool {
     flash_info.patch_info.is_some()
 }
 
 /// Enter CBOOT and read the hardware version to determine the unlock state.
 ///
-/// Leaves the ECU in the programming session (i.e. in CBOOT) — see the module
-/// docs. Returns `Unknown` rather than an error for anything that merely means
-/// "could not tell", and reserves `Err` for a transport-level failure.
+/// Leaves the ECU in CBOOT. Returns `Unknown` for anything inconclusive;
+/// `Err` only for transport-level failure.
 pub async fn probe_unlock_state<T: TransportLayer>(
     transport: &T,
     flash_info: &FlashInfo,
@@ -131,36 +111,41 @@ pub async fn probe_unlock_state<T: TransportLayer>(
     // 1. Extended session.
     uds.diagnostic_session_control(0x03).await?;
 
-    // 2. Programming precondition — same order the captured tester session
-    //    uses. A refusal here is *not* fatal: the ECU frequently answers
-    //    conditionsNotCorrect and still accepts the programming session, which
-    //    is why the flash sequence gets into CBOOT where an earlier version of
-    //    this probe gave up. Note it and keep going; step 3 is the real test.
-    if let Err(e) = uds
-        .routine_control(RoutineControlType::Start, 0x0203, None)
-        .await
-    {
-        tracing::warn!("Programming precondition check refused ({e}); trying the session anyway");
+    // 2. Programming preconditions, same order as the captured tester session.
+    //    An NRC here is not fatal: ECUs answer conditionsNotCorrect and still
+    //    accept the programming session. Record it as the explanation if
+    //    step 3 fails.
+    let (unmet, precondition_nrc) = check_programming_preconditions(&uds).await?;
+    if !unmet.is_empty() {
+        tracing::warn!(
+            "The ECU reports unmet programming preconditions:\n{}",
+            describe_preconditions(&unmet)
+        );
     }
 
     let _ = uds.tester_present().await;
 
-    // 3. Programming session — this is what puts the ECU into CBOOT, and it is
-    //    the whole reason the probe has a side effect. The SwitchPatch fallback
-    //    is the same one `run_flash_sequence` uses; it is only a way *into*
-    //    CBOOT, never evidence about the unlock state — that comes from the
-    //    `0xF1A3` read below and nowhere else.
+    // 3. Programming session puts the ECU into CBOOT. The SwitchPatch fallback
+    //    matches `run_flash_sequence`; it is only a way in, not evidence of the
+    //    unlock state.
     if let Err(e) = uds.diagnostic_session_control(0x02).await {
-        tracing::warn!("Normal programming session request failed ({e}), trying SwitchPatch");
-        if let Err(fallback) = crate::flash::send_switchpatch(transport).await {
+        let normal = FlashError::from(e).from_service("DiagnosticSessionControl (10 02)");
+        tracing::warn!("Normal programming session request failed ({normal}), trying SwitchPatch");
+        if let Err(switchpatch) = crate::flash::send_switchpatch(transport).await {
+            let refused = ProgrammingSessionRefused {
+                normal,
+                switchpatch,
+                unmet,
+                precondition_nrc,
+            };
             return Ok(unknown(format!(
-                "the ECU would not enter the bootloader (normal request: {e}; \
-                 SwitchPatch: {fallback}), so its unlock state cannot be read"
+                "the ECU would not enter the bootloader, so its unlock state cannot be \
+                 read. {refused}"
             )));
         }
     }
 
-    // 4. CBOOT is answering now — read the marker.
+    // 4. Read the marker from CBOOT.
     match uds.read_data_by_identifier(DID_HARDWARE_VERSION).await {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -191,17 +176,16 @@ fn unknown(reason: String) -> UnlockProbe {
     }
 }
 
-/// Reset the ECU so it leaves CBOOT and boots the application again.
+/// Reset the ECU so it leaves CBOOT and boots the application.
 ///
-/// Call this after [`probe_unlock_state`] whenever the caller is **not** going
-/// on to flash. The ECU hard-resets and normally does not answer, so a timeout
-/// is the expected outcome and is not an error.
+/// Call after [`probe_unlock_state`] when not going on to flash. The ECU
+/// hard-resets without answering, so a timeout is expected.
 pub async fn leave_bootloader<T: TransportLayer>(transport: &T) -> Result<(), FlashError> {
     let uds = UDSClient::new(transport);
     match uds.ecu_reset(0x01).await {
         Ok(_) => Ok(()),
         Err(automotive::Error::Timeout) => {
-            tracing::debug!("ECUReset: no response (expected — the ECU is rebooting)");
+            tracing::debug!("ECUReset: no response (expected, ECU rebooting)");
             Ok(())
         }
         Err(e) => Err(FlashError::from(e)),
@@ -231,7 +215,7 @@ mod tests {
         );
     }
 
-    /// Only the X prefix is the marker — other revisions are stock, not unknown.
+    /// Only the X prefix is the marker; other revisions are stock, not unknown.
     #[test]
     fn other_revisions_read_as_locked() {
         for v in [&b"H13"[..], b"J13", b"H01", b"K22"] {

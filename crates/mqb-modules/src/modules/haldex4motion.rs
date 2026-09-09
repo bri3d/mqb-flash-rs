@@ -55,7 +55,7 @@ const BINFILE_LAYOUT: &[(u8, usize)] = &[
 
 /// Haldex-specific checksum header locations.
 pub const CHECKSUM_BLOCK_LOCATION: &[(u8, usize)] = &[
-    (1, 0x0),   // DRIVER (No CS)
+    (1, 0x0),   // DRIVER (no checksum)
     (2, 0x10),  // CAL
     (3, 0x200), // ASW
     (4, 0x0),   // Version
@@ -65,7 +65,7 @@ const BLOCK_NAME_TO_NUMBER: &[(&str, u8)] =
     &[("DRIVER", 1), ("CAL", 2), ("ASW", 3), ("VERSION", 4)];
 
 pub static HALDEX_FLASH_INFO: FlashInfo = FlashInfo {
-    base_addresses: &[], // No base addresses for Haldex
+    base_addresses: &[], // Haldex uses no base addresses
     block_lengths: BLOCK_LENGTHS,
     sa2_script: SA2_SCRIPT,
     block_names_frf: BLOCK_NAMES_FRF,
@@ -85,9 +85,9 @@ pub static HALDEX_FLASH_INFO: FlashInfo = FlashInfo {
     checksum_kind: ChecksumKind::Haldex,
     lzss10_odx: false,
     dynamic_block_length_offsets: &[
-        (2, 0x14),  // CAL: length at offset 0x14
-        (3, 0x204), // ASW: length at offset 0x204
-        (4, 0x04),  // VERSION: length at offset 0x04
+        (2, 0x14),  // CAL
+        (3, 0x204), // ASW
+        (4, 0x04),  // VERSION
     ],
     compression_type: 0x00,
     encryption_type: 0x00,

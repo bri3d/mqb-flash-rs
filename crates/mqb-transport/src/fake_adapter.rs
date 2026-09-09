@@ -2,14 +2,12 @@
 //!
 //! # Fixture file format (`.can`)
 //!
-//! Plain-text, one line per UDS message.  ISO-TP framing is handled
-//! internally — fixture entries contain raw **UDS PDU bytes** only
-//! (no ISO-TP length or SN header bytes).
+//! Plain text, one UDS PDU per line. Entries carry raw UDS bytes only; ISO-TP
+//! framing (length, SN, flow control) is applied internally.
 //!
 //! ```text
 //! # comment lines start with '#'
-//! # T = tester→ECU (UDS message we send)
-//! # R = ECU→tester (UDS message we receive back)
+//! # T = tester -> ECU (request), R = ECU -> tester (response)
 //! # <dir> <11-bit-id-hex> <uds-bytes-hex-space-separated>
 //! T 7E0 10 03
 //! R 7E8 50 03 00 32 01 f4
@@ -17,27 +15,16 @@
 //! R 7E8 62 f1 90 57 56 57 55 46 37 41 55 32 47 57 39 38 37 36 35 30
 //! ```
 //!
-//! ## Multi-frame messages
+//! Incoming tester frames are reassembled and the PDU matched against the
+//! next T-line; R-line PDUs are fragmented into ISO-TP frames when queued.
 //!
-//! Incoming tester frames are reassembled and the completed PDU matched against
-//! the next T-line; outgoing R-line PDUs are fragmented into ISO-TP frames
-//! before being queued.
+//! TransferData (SID `0x36`) is answered `76 <counter>` with no fixture
+//! entry, so fixtures need not embed flash blobs.
 //!
-//! ## TransferData (SID 0x36)
-//!
-//! Any complete incoming `0x36` automatically elicits `76 <counter>` with no
-//! fixture entry, so fixtures need not embed large flash blobs.
-//!
-//! ## Ordered vs. interactive mode
-//!
-//! By default the fixture is a **script**: each incoming UDS PDU must match the
-//! next pending T-line in sequence, which is what a deterministic flash needs.
-//!
-//! A fixture whose comment header carries `# mode: interactive` is loaded
-//! instead as a request-keyed lookup table, so any request is answered
-//! regardless of order and a GUI can be clicked through non-deterministically.
-//! Requests with no entry get generic per-service synthetic responses, falling
-//! back to NRC `0x31` (requestOutOfRange).
+//! Ordered mode (default): each incoming PDU must match the next pending
+//! T-line. A `# mode: interactive` comment loads the fixture as a
+//! request-keyed table answered in any order, for click-through GUI tests;
+//! unknown requests get a per-service synthetic response or NRC `0x31`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -63,24 +50,21 @@ enum Direction {
 
 /// How the adapter resolves an incoming request into a response.
 enum Responder {
-    /// Sequential script — each request must match the next pending T-line.
+    /// Sequential script: each request must match the next pending T-line.
     Ordered(VecDeque<FixtureEntry>),
-    /// Request-keyed lookup — `request UDS bytes → list of response UDS PDUs`.
+    /// Request-keyed lookup: request UDS bytes to response UDS PDUs.
     Interactive(HashMap<Vec<u8>, Vec<Vec<u8>>>),
 }
 
 // ── FakeCanAdapter ────────────────────────────────────────────────────────────
 
-/// A blocking [`CanAdapter`] that replays a `.can` fixture file.
-///
-/// Fixture entries use raw UDS PDU bytes; ISO-TP fragmentation and
-/// reassembly are handled internally.
+/// Blocking [`CanAdapter`] that replays a `.can` fixture file (see module docs).
 pub struct FakeCanAdapter {
     responder: Responder,
     rx_queue: VecDeque<Frame>,
-    /// CAN ID used for ECU→tester frames we fabricate (FC, auto-responses).
+    /// CAN ID for fabricated ECU-to-tester frames (FC, auto-responses).
     ecu_tx_id: u32,
-    /// ISO-TP reassembly state for an ongoing multi-frame tester message.
+    /// Reassembly state for an in-progress multi-frame tester message.
     isotp_pending: Option<Reassembler>,
 }
 
@@ -116,12 +100,10 @@ impl FakeCanAdapter {
         }
     }
 
-    /// Called when a complete incoming UDS PDU has been reassembled.
+    /// Answer a complete incoming UDS PDU.
     ///
-    /// * SID 0x36 (TransferData) → auto-respond with `76 <counter>`.
-    /// * Ordered mode → advance the fixture and enqueue R-frames.
-    /// * Interactive mode → keyed lookup, then a synthetic per-service
-    ///   response, then NRC `0x31` for anything unknown.
+    /// SID `0x36`: `76 <counter>`. Ordered: advance the fixture and enqueue
+    /// its R-lines. Interactive: keyed lookup, else synthetic response.
     fn handle_complete_uds(&mut self, uds: &[u8]) {
         let sid = uds.first().copied().unwrap_or(0);
 
@@ -134,8 +116,7 @@ impl FakeCanAdapter {
             return;
         }
 
-        // Resolve the response PDUs first so no borrow of `self.responder`
-        // is held across the `enqueue_uds_response` calls below.
+        // Resolve responses first; `enqueue_uds_response` needs `&mut self`.
         let responses: Vec<Vec<u8>> = match &mut self.responder {
             Responder::Ordered(fixture) => {
                 let mut out = Vec::new();
@@ -144,7 +125,7 @@ impl FakeCanAdapter {
                         if expected.direction == Direction::Tx && expected.uds == uds =>
                     {
                         fixture.pop_front();
-                        // Drain all immediately-following R-entries.
+                        // Take every R-entry that follows.
                         while matches!(fixture.front(), Some(e) if e.direction == Direction::Rx) {
                             out.push(fixture.pop_front().expect("front was Some").uds);
                         }
@@ -177,10 +158,8 @@ impl FakeCanAdapter {
     }
 }
 
-/// Build the request-keyed response table for interactive mode.
-///
-/// Each `T` line opens a new request; every `R` line that follows it (until
-/// the next `T`) is one of that request's responses.
+/// Build the interactive-mode table: each `T` line keys the `R` lines that
+/// follow it up to the next `T`.
 fn build_response_map(entries: Vec<FixtureEntry>) -> HashMap<Vec<u8>, Vec<Vec<u8>>> {
     let mut map: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
     let mut current: Option<Vec<u8>> = None;
@@ -202,45 +181,41 @@ fn build_response_map(entries: Vec<FixtureEntry>) -> HashMap<Vec<u8>, Vec<Vec<u8
     map
 }
 
-/// Synthesize a response for a request with no explicit fixture entry — used
-/// only in interactive mode.
+/// Interactive-mode response for a request with no fixture entry.
 ///
-/// Covers the services whose response is a fixed echo of the request, so a
-/// generator need not enumerate every payload: session control, tester present,
-/// clear-DTC, write, IO-control, routine start/stop, and SecurityAccess.
-/// Everything else gets NRC `0x31` (requestOutOfRange).
+/// Services whose positive response echoes the request (`0x10`, `0x3E`,
+/// `0x14`, `0x2E`, `0x2F`, `0x31`, `0x27`) get one; everything else gets
+/// NRC `0x31` (requestOutOfRange).
 fn synth_uds_response(uds: &[u8]) -> Vec<u8> {
     let sid = uds.first().copied().unwrap_or(0);
     match sid {
-        // DiagnosticSessionControl → positive with standard P2/P2* timings.
+        // DiagnosticSessionControl: positive with standard P2/P2* timings.
         0x10 => {
             let sub = uds.get(1).copied().unwrap_or(0x01);
             vec![0x50, sub, 0x00, 0x32, 0x01, 0xF4]
         }
-        // TesterPresent → positive.
+        // TesterPresent.
         0x3E => {
             let sub = uds.get(1).copied().unwrap_or(0x00);
             vec![0x7E, sub]
         }
-        // ClearDiagnosticInformation → positive.
+        // ClearDiagnosticInformation.
         0x14 => vec![0x54],
-        // WriteDataByIdentifier → echo the 2-byte DID.
+        // WriteDataByIdentifier: echo the DID.
         0x2E if uds.len() >= 3 => vec![0x6E, uds[1], uds[2]],
-        // InputOutputControlByIdentifier → echo DID + controlParameter
-        // (+ controlState, which the GUI ignores but UDS allows).
+        // InputOutputControlByIdentifier: echo DID, controlParameter and
+        // controlState.
         0x2F if uds.len() >= 3 => {
             let mut r = Vec::with_capacity(uds.len());
             r.push(0x6F);
             r.extend_from_slice(&uds[1..]);
             r
         }
-        // RoutineControl Start/Stop/RequestResults → echo subfunction + RID.
-        // A RequestResults poll with a real status payload comes from an
-        // explicit fixture entry; this is the fallback.
+        // RoutineControl: echo subfunction and RID. A RequestResults with a
+        // real status payload needs an explicit fixture entry.
         0x31 if uds.len() >= 4 => vec![0x71, uds[1], uds[2], uds[3]],
-        // SecurityAccess: requestSeed (odd subfunction) returns a fixed non-zero
-        // 4-byte seed; sendKey (even) is always accepted, since the fake adapter
-        // cannot validate a real key.
+        // SecurityAccess: requestSeed (odd) returns a fixed 4-byte seed;
+        // sendKey (even) is always accepted.
         0x27 if uds.len() >= 2 => {
             let sub = uds[1];
             if sub % 2 == 1 {
@@ -256,10 +231,8 @@ fn synth_uds_response(uds: &[u8]) -> Vec<u8> {
 
 // ── Fixture parser ────────────────────────────────────────────────────────────
 
-/// Parse a fixture file into `(interactive, entries)`.
-///
-/// `interactive` is `true` when a comment line carries the
-/// `mode: interactive` directive (see the module docs).
+/// Parse a fixture file into `(interactive, entries)`; `interactive` is set
+/// by a `# mode: interactive` comment.
 fn parse_fixture(content: &str) -> (bool, Vec<FixtureEntry>) {
     let mut entries = Vec::new();
     let mut interactive = false;
@@ -317,8 +290,7 @@ impl CanAdapter for FakeCanAdapter {
                 continue;
             }
 
-            // AsyncCanAdapter::send() awaits a loopback echo before resolving.
-            // Return a loopback copy so the send future doesn't block forever.
+            // AsyncCanAdapter::send() waits for a loopback echo; provide one.
             let mut loopback = frame.clone();
             loopback.loopback = true;
             self.rx_queue.push_back(loopback);
@@ -332,7 +304,7 @@ impl CanAdapter for FakeCanAdapter {
 
             match frame_type {
                 0x0 => {
-                    // Single Frame: byte[0] low nibble = UDS length
+                    // Single Frame: low nibble of byte 0 is the UDS length.
                     let len = (data[0] & 0x0F) as usize;
                     if len == 0 || len > 7 || data.len() < 1 + len {
                         tracing::warn!("FakeCanAdapter: malformed SF (data={:02X?})", data);
@@ -343,11 +315,11 @@ impl CanAdapter for FakeCanAdapter {
                 }
 
                 0x1 => {
-                    // First Frame: total_len from bytes [0..2]
+                    // First Frame: 12-bit total length in bytes 0..2.
                     let total_len = (((data[0] & 0x0F) as usize) << 8)
                         | (data.get(1).copied().unwrap_or(0) as usize);
 
-                    // Auto-respond with ClearToSend flow control.
+                    // Answer with ClearToSend flow control.
                     let fc_data = [0x30u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     if let Ok(fc) =
                         Frame::new(frame.bus, Identifier::from(self.ecu_tx_id), &fc_data)
@@ -355,7 +327,7 @@ impl CanAdapter for FakeCanAdapter {
                         self.rx_queue.push_back(fc);
                     }
 
-                    // Start ISO-TP reassembly: FF carries bytes 2..7
+                    // FF payload is bytes 2..8.
                     let payload_end = data.len().min(8);
                     let mut r = Reassembler::new(total_len);
                     r.push_first_frame(&data[2..payload_end]);
@@ -363,7 +335,7 @@ impl CanAdapter for FakeCanAdapter {
                 }
 
                 0x2 => {
-                    // Consecutive Frame: payload starts at byte[1]
+                    // Consecutive Frame: payload from byte 1.
                     if let Some(pending) = self.isotp_pending.as_mut() {
                         let payload_end = data.len().min(8);
                         if payload_end <= 1 {
@@ -381,8 +353,7 @@ impl CanAdapter for FakeCanAdapter {
                 }
 
                 0x3 => {
-                    // Flow Control (tester responding to an ECU First Frame).
-                    // We already enqueued all CFs at once, so nothing to do here.
+                    // Flow Control from the tester; all CFs were already queued.
                 }
 
                 _ => {
@@ -399,7 +370,7 @@ impl CanAdapter for FakeCanAdapter {
 
     fn recv(&mut self) -> automotive::Result<Vec<Frame>> {
         if self.rx_queue.is_empty() {
-            // Yield briefly so the polling loop does not busy-spin.
+            // Avoid busy-spinning the poll loop.
             std::thread::sleep(std::time::Duration::from_millis(5));
             return Ok(vec![]);
         }
@@ -466,7 +437,7 @@ mod tests {
             synth_uds_response(&[0x31, 0x01, 0x02, 0x03]),
             vec![0x71, 0x01, 0x02, 0x03]
         );
-        // SecurityAccess: requestSeed (odd) → seed; sendKey (even) → accepted.
+        // SecurityAccess: requestSeed (odd) gets a seed; sendKey (even) is accepted.
         assert_eq!(
             synth_uds_response(&[0x27, 0x03]),
             vec![0x67, 0x03, 0x01, 0x02, 0x03, 0x04]
@@ -475,7 +446,7 @@ mod tests {
             synth_uds_response(&[0x27, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]),
             vec![0x67, 0x04],
         );
-        // Unknown read → requestOutOfRange.
+        // Unknown read: requestOutOfRange.
         assert_eq!(
             synth_uds_response(&[0x22, 0xAB, 0xCD]),
             vec![0x7F, 0x22, 0x31]

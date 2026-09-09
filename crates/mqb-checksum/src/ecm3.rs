@@ -32,15 +32,12 @@ const CSV_FIELDS_BEFORE_QUOTED: usize = 8;
 
 /// Load the ECM3 address range from the embedded `box_codes.csv` for a CAL version string.
 ///
-/// The two address columns are **decimal** (the file contains no `0x` prefixes) and are
-/// already CAL-block-relative file offsets for the Simos18 family, so they are returned
-/// verbatim — matching the Python reference, which returns the raw strings and applies
-/// `int(..)` base 10 in `validate_ecm3` without any base-address adjustment.
+/// The two address columns are decimal (no `0x` prefix) and already CAL-block-relative
+/// file offsets for the Simos18 family, so they are returned verbatim.
 ///
-/// Some rows (Simos10, and a handful of malformed entries with negative numbers) carry
-/// values that are not CAL-relative. Those cannot be used as slice indices, so a
-/// non-parsing or negative value yields `None` rather than a panic; Python would silently
-/// compute a garbage checksum from them.
+/// Some rows (Simos10, plus malformed entries with negative numbers) carry values that are
+/// not CAL-relative and cannot be used as slice indices; a non-parsing or negative value
+/// yields `None`.
 fn load_ecm3_from_csv(cal_version: &str) -> Option<(usize, usize)> {
     for line in BOX_CODES_CSV.lines().skip(1) {
         let fields: Vec<&str> = line.splitn(CSV_FIELDS_BEFORE_QUOTED + 1, ',').collect();

@@ -1,25 +1,20 @@
-//! The two CRC-16 flavours the Simos18 NVRAM uses.
+//! The two CRC-16 variants used by Simos18 NVRAM. Do not mix them up.
 //!
-//! * [`crc16_8005`] — poly `0x8005`, **reflected** (so the table is built from
-//!   `0xA001`), used by both DFlash record layers. Seeded [`INIT_INNER`] for the
-//!   inner content prefix and [`INIT_OUTER`] for the outer record trailer.
-//! * [`crc16_ccitt_false`] — poly `0x1021`, init `0xFFFF`, MSB-first, no
-//!   reflection and no final XOR. This is the one the *immobilizer* uses inside
-//!   its `datStat` / `datDat` sub-records, and the one the diagnostic login PIN
-//!   is derived with.
-//!
-//! The two are unrelated despite both being "CRC-16"; mixing them up produces
-//! plausible-looking garbage, so they live in one file to keep the contrast
-//! visible.
+//! * [`crc16_8005`]: poly `0x8005`, reflected (table built from `0xA001`).
+//!   Both DFlash record layers; seed [`INIT_INNER`] for the inner content
+//!   prefix, [`INIT_OUTER`] for the outer record trailer.
+//! * [`crc16_ccitt_false`]: poly `0x1021`, init `0xFFFF`, MSB-first, no
+//!   reflection, no final XOR. Immobilizer `datStat` / `datDat` sub-records
+//!   and the diagnostic login PIN.
 
-/// Seed for the inner content CRC, stored as a 2-byte little-endian prefix on
-/// channels whose `record_way` is 1.
+/// Seed for the inner content CRC, stored as a 2-byte LE prefix on
+/// `record_way 1` channels.
 pub const INIT_INNER: u16 = 0xABCD;
 
-/// Seed for the outer record CRC, stored big-endian after the record marker.
+/// Seed for the outer record CRC, stored BE after the record marker.
 pub const INIT_OUTER: u16 = 0xA55A;
 
-/// Reflected table for poly `0x8005` (i.e. `0xA001` in reflected form).
+/// Reflected table for poly `0x8005` (`0xA001` reflected).
 const TABLE: [u16; 256] = build_table();
 
 const fn build_table() -> [u16; 256] {
@@ -42,9 +37,7 @@ const fn build_table() -> [u16; 256] {
     table
 }
 
-/// CRC-16 poly `0x8005` (reflected) over `data`, starting from `init`.
-///
-/// Both DFlash record layers use this; only the seed differs.
+/// CRC-16 poly `0x8005` (reflected) over `data`, seeded with `init`.
 pub fn crc16_8005(init: u16, data: &[u8]) -> u16 {
     let mut crc = init;
     for &byte in data {
@@ -54,10 +47,7 @@ pub fn crc16_8005(init: u16, data: &[u8]) -> u16 {
 }
 
 /// CRC-16/CCITT-FALSE: poly `0x1021`, init `0xFFFF`, MSB-first, no reflection,
-/// no final XOR.
-///
-/// Used for `datStat` / `datDat` inside the immobilizer record and for the
-/// diagnostic login PIN.
+/// no final XOR. Immobilizer `datStat` / `datDat` and the diagnostic login PIN.
 pub fn crc16_ccitt_false(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xFFFF;
     for &byte in data {
@@ -77,8 +67,7 @@ pub fn crc16_ccitt_false(data: &[u8]) -> u16 {
 mod tests {
     use super::*;
 
-    /// The reflected-0x8005 table pinned against the first entries of the table
-    /// the Python tool embeds verbatim.
+    /// Table entries pinned against the table the Python tool embeds.
     #[test]
     fn table_matches_embedded_reference() {
         assert_eq!(TABLE[0], 0x0000);
@@ -88,16 +77,16 @@ mod tests {
         assert_eq!(TABLE[255], 0x4040);
     }
 
-    /// The outer [T] record CRC worked through by hand in NVCRYPT.md: channel
-    /// 0x2A's 8-byte record plus its trailer CRCs to 0x50AE.
+    /// Outer [T] record CRC from NVCRYPT.md: channel 0x2A's 8-byte record plus
+    /// trailer CRCs to 0x50AE.
     #[test]
     fn outer_crc_matches_documented_record() {
         let data = hex("600c00555500007e0500000100462a");
         assert_eq!(crc16_8005(INIT_OUTER, &data), 0x50AE);
     }
 
-    /// The inner [P] content CRC from the same document: channel 1's content,
-    /// without the 2-byte prefix, CRCs to the prefix value 0x2042.
+    /// Inner [P] content CRC from NVCRYPT.md: channel 1's content without the
+    /// 2-byte prefix CRCs to 0x2042.
     #[test]
     fn inner_crc_matches_documented_record() {
         let data = hex("3131315343384630483830300000");

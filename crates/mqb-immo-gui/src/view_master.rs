@@ -1,10 +1,9 @@
-//! The master-emulator tab: playing the instrument cluster.
+//! Master-emulator tab: emulate the instrument cluster.
 //!
 //! The ECU asks on CAN `0x010` and expects an answer on `0x011` within its
-//! retry window. Everything the master needs comes out of the ECU's own
-//! encrypted NVRAM — `noKeySecu`, `noKeyMst` and `idxTun` — plus `idxLab`,
-//! which is not in the record but which a live ECU publishes unauthenticated in
-//! DID `0x2ED`.
+//! retry window. Needs `noKeySecu`, `noKeyMst` and `idxTun` from the ECU's
+//! NVRAM, plus `idxLab`, which is not in the record but is published
+//! unauthenticated in DID `0x2ED`.
 
 use iced::widget::{button, column, row, text, Column, Space};
 use iced::{Alignment, Element, Length};
@@ -20,11 +19,7 @@ use crate::widgets::{coloured, field, group, panel, MONO};
 pub fn view(state: &State) -> Element<'_, Message> {
     let mut col: Column<Message> = column![].spacing(12);
 
-    col = col.push(view_secrets::view(
-        state,
-        Which::Target,
-        "The ECU's secrets",
-    ));
+    col = col.push(view_secrets::view(state, Which::Target, "ECU secrets"));
 
     col = col.push(key_panel(state));
     col = col.push(controls(state));
@@ -65,7 +60,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
                 "noKeySlave",
                 match update.no_key_slave {
                     Some(value) => format!("{}  (recovered)", hex(&value)),
-                    None => "not recovered — only the ECU→master direction uses it".into(),
+                    None => "not recovered (only the ECU-to-master direction uses it)".into(),
                 },
             ),
             field("Last request", hex_spaced(&update.request)),
@@ -164,15 +159,15 @@ fn key_panel(state: &State) -> Element<'_, Message> {
         col = col.push(field(
             "ECU reports idxLab",
             format!(
-                "0x{idx_lab:02X} → {}",
+                "0x{idx_lab:02X}, master key {}",
                 hex(&mqb_immo::master_key_for_idx_lab(idx_lab))
             ),
         ));
     }
 
     col = col.push(coloured(
-        "idxLab is production data and is not in the immobilizer record, so a dump alone cannot \
-         say which of the three master keys applies. A live ECU publishes it in the clear.",
+        "idxLab is production data and not in the immobilizer record, so a dump alone cannot \
+         tell which of the three master keys applies. A live ECU publishes it in the clear.",
         theme::muted,
     ));
 
@@ -193,15 +188,14 @@ fn controls(state: &State) -> Element<'_, Message> {
 
     if !ready {
         col = col.push(coloured(
-            "Load the ECU's secrets above before starting.",
+            "Load the ECU secrets above first.",
             theme::warning,
         ));
     }
     if !can_run {
         col = col.push(coloured(
-            "Master emulation needs a connection that exposes raw CAN frames on the powertrain \
-             bus. Behind the vehicle gateway, or on a hardware ISO 15765 channel, the ECU's \
-             requests on 0x010 are not visible at all.",
+            "Master emulation needs raw CAN on the powertrain bus. Behind the vehicle gateway \
+             or on a hardware ISO 15765 channel, the ECU's requests on 0x010 are not visible.",
             theme::warning,
         ));
     }

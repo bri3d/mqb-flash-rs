@@ -1,16 +1,9 @@
-//! Simos18 immobilizer pre-flight check — the UDS side.
+//! Simos18 immobilizer pre-flight check, UDS side.
 //!
-//! The decoding and the rules live in [`mqb_immo::state`], so the flash wizard
-//! and the standalone immobilizer tool judge an ECU by exactly the same
-//! reasoning. This module is the part that needs a transport: reading the
-//! status DIDs off a live ECU.
-//!
-//! Everything the rules layer exports is re-exported here, so callers can keep
-//! importing it from `mqb_flash_uds::immo`.
-//!
-//! All reads are `ReadDataByIdentifier` on the module's normal channel
-//! (tester `0x7E0` / ECU `0x7E8`) in the *default* session, with no
-//! SecurityAccess and no immobilizer login.
+//! Decoding and rules live in [`mqb_immo::state`] (re-exported here) so the
+//! flash wizard and the immobilizer tool share them. This module only reads
+//! the status DIDs: `ReadDataByIdentifier` on `0x7E0`/`0x7E8` in the default
+//! session, no SecurityAccess, no immobilizer login.
 
 use automotive::TransportLayer;
 
@@ -20,12 +13,10 @@ use crate::flash::read_dids;
 
 /// Read every immobilizer DID in the required order.
 ///
-/// Never fails: DIDs the ECU refuses are simply absent from the snapshot, which
-/// the rules treat as [`Severity::Unknown`] (fail-open). Response-pending
-/// (NRC `0x78`) is handled inside `UDSClient`.
-///
-/// Takes an [`ImmoSupport`] token so the module gate cannot be bypassed by
-/// reading first and looking for a way to build a snapshot afterwards.
+/// Never fails: refused DIDs are absent from the snapshot and the rules treat
+/// them as [`Severity::Unknown`] (fail-open). NRC `0x78` is handled by
+/// `UDSClient`. The [`ImmoSupport`] token keeps the module gate in front of
+/// the read.
 pub async fn read_immo_snapshot<T: TransportLayer>(
     transport: &T,
     support: ImmoSupport,

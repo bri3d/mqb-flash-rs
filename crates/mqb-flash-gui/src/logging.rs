@@ -1,19 +1,15 @@
 //! Optional protocol logging to a file.
 //!
-//! The release GUI is built with `windows_subsystem = "windows"`, so it has no
-//! console and `tracing`'s terminal output goes nowhere: without a file there
-//! is no record of a failed flash.
+//! The release GUI is `windows_subsystem = "windows"`: no console, so
+//! `tracing` output is lost unless written to a file.
 //!
-//! Opt-in, because it needs `debug`, where `automotive` logs every ISO-TP
-//! frame — tens of thousands of lines per flash. The checkbox on the interface
-//! screen is the switch.
+//! Opt-in via the checkbox on the interface screen: it logs at `debug`, where
+//! `automotive` dumps every ISO-TP frame (tens of thousands of lines per
+//! flash).
 //!
-//! Two layers are installed at startup and never replaced: the console layer,
-//! unchanged; and the file layer, whose filter reads [`ENABLED`] per event, so
-//! toggling is one atomic store rather than a subscriber rebuild.
-//!
-//! The file is unbuffered, so a flash that dies mid-transfer still leaves a
-//! complete log.
+//! Console and file layers are installed once at startup; the file layer's
+//! filter reads [`ENABLED`] per event, so toggling is one atomic store.
+//! The file is unbuffered so a flash that dies mid-transfer leaves a full log.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -26,8 +22,7 @@ use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 
-/// Log file name, alongside the executable. Fixed rather than timestamped so
-/// the path can be stated once.
+/// Log file name, beside the executable. Fixed, not timestamped.
 const LOG_FILE_NAME: &str = "mqb-flash.log";
 
 /// Whether the file layer currently accepts events.
@@ -36,7 +31,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The open log file, shared between the GUI and the `tracing` writer.
 static FILE: OnceLock<Arc<Mutex<Option<File>>>> = OnceLock::new();
 
-/// Remembered separately so the path can be read without the file lock.
+/// Kept separately so the path can be read without the file lock.
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 fn file_slot() -> &'static Arc<Mutex<Option<File>>> {
@@ -45,10 +40,9 @@ fn file_slot() -> &'static Arc<Mutex<Option<File>>> {
 
 /// Which events reach the log file when it is on.
 ///
-/// `debug` on our own crates and on `automotive` is what puts the PDU bytes in
-/// the file: `automotive::isotp` and `automotive::j2534` log every TX and RX
-/// payload as hex at that level. Anything noisier (`trace`, and the whole of
-/// `wgpu`/`iced`) is not protocol and stays out.
+/// `debug` on `mqb_*` and `automotive` targets; `automotive::isotp` and
+/// `automotive::j2534` hex-dump TX/RX payloads at that level. `trace` and
+/// `wgpu`/`iced` targets stay out.
 fn wanted(target: &str, level: Level) -> bool {
     level <= Level::DEBUG && (target.starts_with("mqb_") || target.starts_with("automotive"))
 }
@@ -79,8 +73,7 @@ pub fn init() {
 
 /// Turn file logging on or off.
 ///
-/// Returns the path being written to when enabling. Enabling twice reuses the
-/// already-open file, so toggling the checkbox does not restart the log.
+/// Returns the log path when enabling. Enabling again reuses the open file.
 pub fn set_enabled(on: bool) -> Result<Option<PathBuf>, String> {
     let slot = file_slot();
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -95,10 +88,10 @@ pub fn set_enabled(on: bool) -> Result<Option<PathBuf>, String> {
 
     if guard.is_none() {
         let (mut file, path) = open_log()?;
-        // The file is appended to, so mark where each run starts.
+        // The file is append-only; mark where each run starts.
         let _ = writeln!(
             file,
-            "==== mqb-flash-gui {} — protocol logging enabled ====",
+            "==== mqb-flash-gui {} protocol logging enabled ====",
             env!("CARGO_PKG_VERSION")
         );
         *guard = Some(file);
@@ -110,10 +103,8 @@ pub fn set_enabled(on: bool) -> Result<Option<PathBuf>, String> {
     Ok(PATH.get().cloned())
 }
 
-/// Open the log next to the executable, falling back to the temp directory.
-///
-/// The executable's directory is the first place a user looks, but it is not
-/// always writable — Program Files, a read-only share, a mounted image.
+/// Open the log beside the executable, falling back to the temp directory
+/// when that is not writable (Program Files, read-only share).
 fn open_log() -> Result<(File, PathBuf), String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -141,11 +132,8 @@ fn open_log() -> Result<(File, PathBuf), String> {
     })
 }
 
-/// A `MakeWriter` over an optionally-open file.
-///
-/// When the file is closed, writes are discarded rather than failing: the
-/// filter should have kept them out, and a logging error must never surface as
-/// a flashing error.
+/// `MakeWriter` over an optionally-open file. Writes while closed are
+/// discarded, never errors: a logging failure must not become a flash failure.
 #[derive(Clone)]
 struct LogFile(Arc<Mutex<Option<File>>>);
 
@@ -179,8 +167,7 @@ impl Write for LogFileGuard<'_> {
 mod tests {
     use super::*;
 
-    /// `wanted` is the whole filter: `wgpu` at debug would make the log
-    /// unreadable, and excluding `automotive` would drop the PDU bytes.
+    /// `wgpu` at debug would swamp the log; dropping `automotive` loses PDU bytes.
     #[test]
     fn only_protocol_targets_at_debug_reach_the_file() {
         assert!(wanted("mqb_flash_uds::flash", Level::DEBUG));
@@ -193,16 +180,15 @@ mod tests {
         assert!(!wanted("iced_wgpu::window", Level::INFO));
     }
 
-    /// End to end: nothing is written until the checkbox is on, PDU-level
-    /// events land in the file while it is, and turning it off stops them.
+    /// Nothing is written while off; PDU events land while on; off stops them.
     ///
-    /// This installs the process-wide subscriber, so it must be the only test
-    /// in this binary that calls [`init`].
+    /// Installs the process-wide subscriber: the only test in this binary
+    /// that may call [`init`].
     #[test]
     fn the_switch_actually_starts_and_stops_the_file() {
         init();
 
-        // Off: the event is dropped, and no file has even been opened.
+        // Off: event dropped, no file opened.
         tracing::debug!(target: "automotive::isotp", "TX before");
         assert!(PATH.get().is_none(), "logging off must not open a file");
 

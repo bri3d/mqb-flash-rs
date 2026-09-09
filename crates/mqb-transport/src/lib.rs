@@ -1,14 +1,13 @@
 //! CAN/ISO-TP transport selection.
 //!
-//! This crate holds the transport-layer pieces shared by the flashing tool and
-//! the diagnostics tool, with no dependency on flashing logic (no LZSS, no
-//! SA2, no ECU flash configs):
+//! Transport-layer pieces shared by the flashing and diagnostics tools, with no
+//! dependency on flashing logic (LZSS, SA2, ECU configs):
 //!
-//! * [`Interface`] — selects the physical CAN interface (SocketCAN, Panda,
-//!   J2534, or a fixture-driven fake) and parses/formats the CLI string form.
-//! * [`FakeCanAdapter`] — a fixture-driven `CanAdapter` for tests.
-//! * [`open_can_adapter`] — opens an interface as a long-lived raw CAN adapter,
-//!   for tools that keep one connection up and share it between several users.
+//! * [`Interface`]: physical interface selection (SocketCAN, Panda, J2534,
+//!   DoIP, fixture fake) and its CLI string form.
+//! * [`FakeCanAdapter`]: fixture-driven `CanAdapter` for tests.
+//! * [`open_can_adapter`]: opens an interface as a long-lived raw CAN adapter
+//!   shared between several users.
 
 pub mod fake_adapter;
 pub mod interface;

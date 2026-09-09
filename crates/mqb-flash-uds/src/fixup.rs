@@ -1,22 +1,13 @@
-//! Correcting a firmware image's internal checksums before it is flashed.
+//! Internal checksum correction before flashing. Shared by CLI and GUI.
 //!
-//! Every block carries checksums the ECU verifies after the transfer. A block
-//! that has been modified — a tune, or the CBOOT sample-mode patch — has stale
-//! checksums and will be rejected, or worse, accepted into a state the ECU
-//! cannot boot from. This module is the single place that fixes them, so the
-//! CLI and the GUI cannot drift apart on the order of operations.
+//! Order mirrors `simos_flash_utils.py::checksum_and_patch_blocks`:
 //!
-//! The order matters and mirrors the Python reference
-//! (`simos_flash_utils.py::checksum_and_patch_blocks`):
-//!
-//! 1. ECM3 monitor checksum over CAL (Simos only) — needs ASW1 if present.
+//! 1. ECM3 monitor checksum over CAL (Simos only), needs ASW1 if present.
 //! 2. CBOOT sample-mode patch, if requested.
 //! 3. Per-block checksum fix for every flashable block.
 //!
-//! Compression and encryption happen strictly **after** all of this: for the
-//! modules whose UDS `0x0202` checksum is a CRC-32 of the plain block, that CRC
-//! must be taken over the corrected bytes, so fixing a checksum afterwards
-//! would make the two disagree.
+//! Compression and encryption come after all of this: on CRC-32 modules the
+//! UDS `0x0202` checksum is taken over the corrected plain bytes.
 
 use std::collections::HashMap;
 
@@ -46,11 +37,11 @@ pub struct FixupReport {
     pub changed: Vec<u8>,
 }
 
-/// Fix internal checksums across a set of raw blocks, optionally applying the
-/// CBOOT sample-mode patch first.
+/// Fix internal checksums across raw blocks, optionally applying the CBOOT
+/// sample-mode patch first.
 ///
-/// `blocks` is modified in place. Blocks the module marks as having no internal
-/// checksum are left untouched — see [`FlashInfo::has_internal_checksum`].
+/// `blocks` is modified in place. Blocks without an internal checksum are left
+/// untouched, see [`FlashInfo::has_internal_checksum`].
 pub fn checksum_and_patch_blocks(
     flash_info: &FlashInfo,
     blocks: &mut HashMap<u8, Vec<u8>>,
@@ -58,14 +49,14 @@ pub fn checksum_and_patch_blocks(
 ) -> Result<FixupReport, FixupError> {
     let mut report = FixupReport::default();
 
-    // 1. ECM3 — the CAL block carries a second, monitor-level checksum that the
-    //    per-block Simos CRC32 does not cover.
+    // 1. ECM3: CAL carries a monitor-level checksum not covered by the
+    //    per-block Simos CRC32.
     if flash_info.checksum_kind == ChecksumKind::Simos {
         fix_ecm3(flash_info, blocks, &mut report);
     }
 
-    // 2. CBOOT sample-mode patch. Must come before the per-block pass so the
-    //    patched bytes are what gets checksummed.
+    // 2. CBOOT sample-mode patch, before the per-block pass so the patched
+    //    bytes are checksummed.
     if patch_cboot {
         let cboot_num = flash_info
             .block_to_number("CBOOT")
@@ -88,7 +79,7 @@ pub fn checksum_and_patch_blocks(
         }
         if !flash_info.has_internal_checksum(num) {
             report.notes.push(format!(
-                "block {num}: skipped — this module supplies its checksum externally"
+                "block {num}: skipped, this module supplies its checksum externally"
             ));
             continue;
         }
@@ -151,8 +142,8 @@ pub fn validate_block(
 
 /// Fix the ECM3 monitor checksum on the CAL block.
 ///
-/// Best-effort: an image whose CAL version has no ECM3 row in `box_codes.csv`
-/// simply has no ECM3 region to correct, which is not an error.
+/// Best effort: a CAL with no ECM3 row in `box_codes.csv` has nothing to
+/// correct.
 fn fix_ecm3(flash_info: &FlashInfo, blocks: &mut HashMap<u8, Vec<u8>>, report: &mut FixupReport) {
     let Some(cal_num) = flash_info.block_to_number("CAL") else {
         return;
@@ -165,7 +156,7 @@ fn fix_ecm3(flash_info: &FlashInfo, blocks: &mut HashMap<u8, Vec<u8>>, report: &
     let Some(addresses) = addresses else {
         report
             .notes
-            .push("ECM3: no address range known for this calibration — skipped".into());
+            .push("ECM3: no address range known for this calibration, skipped".into());
         return;
     };
 
@@ -183,8 +174,7 @@ fn fix_ecm3(flash_info: &FlashInfo, blocks: &mut HashMap<u8, Vec<u8>>, report: &
                 .notes
                 .push("CAL: ECM3 monitor checksum already valid".into());
         }
-        // ECM3 is a secondary monitor checksum; a failure here must not stop a
-        // flash that is otherwise correct, but the user should be told.
+        // Secondary checksum: report the failure, do not stop the flash.
         ChecksumState::Invalid | ChecksumState::Failed => {
             report
                 .notes
@@ -200,9 +190,8 @@ mod tests {
         dq250mqb::DQ250_FLASH_INFO, haldex4motion::HALDEX_FLASH_INFO, simos18::S18_FLASH_INFO,
     };
 
-    /// DQ250's DRIVER block is only 0x80E bytes of real code. Running the DSG
-    /// JAMCRC over it overwrites the last four bytes — a live brick path,
-    /// because the documented workflow is `checksum` -> `split-bin` -> `flash`.
+    /// DQ250's DRIVER block is 0x80E bytes of code. The DSG JAMCRC would
+    /// overwrite its last four bytes and brick the module.
     #[test]
     fn dq250_driver_block_is_left_untouched() {
         assert!(!DQ250_FLASH_INFO.has_internal_checksum(2));
@@ -236,8 +225,7 @@ mod tests {
         }
     }
 
-    /// Requesting the CBOOT patch on a module that has no CBOOT is an error,
-    /// not a silent no-op — the old CLI accepted the flag and ignored it.
+    /// CBOOT patch on a module without CBOOT is an error, not a no-op.
     #[test]
     fn patch_cboot_on_a_module_without_cboot_is_an_error() {
         let mut blocks = HashMap::from([(2u8, vec![0u8; 16])]);

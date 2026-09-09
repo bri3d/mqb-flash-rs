@@ -1,9 +1,7 @@
-//! Colours, picked so the same screen reads correctly in a light or a dark
-//! theme.
+//! Colours for light and dark themes.
 //!
-//! Severity is carried by both a colour and a word everywhere it appears —
-//! "the immobilizer is locked" must survive being read on a washed-out laptop
-//! screen in a workshop.
+//! Severity is always carried by a word as well as a colour, so it survives a
+//! washed-out screen.
 
 use iced::{Color, Theme};
 
@@ -20,7 +18,7 @@ pub fn muted(theme: &Theme) -> Color {
     }
 }
 
-/// Something went wrong, or would.
+/// Error or hazard.
 pub fn danger(theme: &Theme) -> Color {
     if is_dark(theme) {
         Color::from_rgb(1.0, 0.45, 0.42)
@@ -29,7 +27,7 @@ pub fn danger(theme: &Theme) -> Color {
     }
 }
 
-/// Worth reading before continuing.
+/// Warning.
 pub fn warning(theme: &Theme) -> Color {
     if is_dark(theme) {
         Color::from_rgb(1.0, 0.78, 0.36)
@@ -47,7 +45,7 @@ pub fn good(theme: &Theme) -> Color {
     }
 }
 
-/// Could not be determined — deliberately distinct from "bad".
+/// Undetermined; distinct from "bad".
 pub fn unknown(theme: &Theme) -> Color {
     if is_dark(theme) {
         Color::from_rgb(0.55, 0.72, 1.0)
@@ -56,7 +54,7 @@ pub fn unknown(theme: &Theme) -> Color {
     }
 }
 
-/// The background of a panel that needs to stand off the page.
+/// Panel background.
 pub fn panel_background(theme: &Theme) -> Color {
     if is_dark(theme) {
         Color::from_rgb(0.14, 0.14, 0.17)

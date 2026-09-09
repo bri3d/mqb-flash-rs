@@ -1,4 +1,4 @@
-//! AES-128-CBC block encryption/decryption using RustCrypto.
+//! AES-128-CBC block crypto (RustCrypto).
 
 use aes::Aes128;
 use cbc::{Decryptor, Encryptor};
@@ -20,7 +20,7 @@ impl AesCrypto {
 
 impl BlockCrypto for AesCrypto {
     fn encrypt(&self, data: &[u8]) -> Vec<u8> {
-        // Pad to block boundary
+        // Zero-pad to a 16-byte boundary.
         let pad_len = (16 - data.len() % 16) % 16;
         let mut buf = data.to_vec();
         buf.extend(std::iter::repeat_n(0u8, pad_len));

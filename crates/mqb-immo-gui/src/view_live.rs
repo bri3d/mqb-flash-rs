@@ -1,8 +1,7 @@
-//! The live-state tab: what the immobilizer says about itself, right now.
+//! Live-state tab: current immobilizer status.
 //!
-//! Everything here comes from unauthenticated `ReadDataByIdentifier` requests
-//! in the default session — no keys, no dump, no SecurityAccess. It therefore
-//! works against any ECU on the bus, including one whose NVRAM cannot be read.
+//! All data comes from unauthenticated `ReadDataByIdentifier` in the default
+//! session: no keys, dump or SecurityAccess, so it works on any ECU on the bus.
 
 use iced::widget::{button, checkbox, column, row, text, Column, Space};
 use iced::{Alignment, Element};
@@ -31,6 +30,22 @@ pub fn view(state: &State) -> Element<'_, Message> {
             .on_toggle(Message::PollingToggled)
             .size(15)
             .text_size(12),
+        Space::new().width(iced::Length::Fill),
+        // ECUReset 11 01. An ECM booted with no master on the bus has given up
+        // on authentication; a reboot makes it ask again for the Master tab.
+        button(
+            text(if state.resetting {
+                "Resetting…"
+            } else {
+                "Hard reset ECU"
+            })
+            .size(13),
+        )
+        .style(button::danger)
+        .on_press_maybe(
+            (state.connection.is_connected() && !state.resetting)
+                .then_some(Message::HardResetPressed),
+        ),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -44,7 +59,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     let Some(live) = state.live.as_ref() else {
         col = col.push(coloured(
             if state.connection.is_connected() {
-                "No reading yet — press Read now."
+                "No reading yet. Press Read now."
             } else {
                 "Connect to an interface to read the immobilizer state."
             },
@@ -61,7 +76,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     if let Some(adapt) = snapshot.raw(DID_STATE).and_then(decode_2ed) {
         let key = master_key_for_idx_lab(adapt.idx_lab);
         col = col.push(group(
-            "Adaptation status — DID 0x2ED",
+            "Adaptation status (DID 0x2ED)",
             vec![
                 field(
                     "stStatFct",
@@ -74,7 +89,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
                 field("ctDatBasFazit", format!("0x{:02X}", adapt.ct_dat_bas_fazit)),
                 field(
                     "idxLab",
-                    format!("0x{:02X} → master key {}", adapt.idx_lab, hex(&key)),
+                    format!("0x{:02X}, master key {}", adapt.idx_lab, hex(&key)),
                 ),
                 field("bLimModEna", yes_no(adapt.b_lim_mod_ena)),
             ],
@@ -84,7 +99,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     // ── Live state (DID 0x2EE) ────────────────────────────────────────────
     if let Some(bits) = snapshot.raw(DID_STATUS_BITS).and_then(decode_2ee) {
         col = col.push(group(
-            "Live state — DID 0x2EE",
+            "Live state (DID 0x2EE)",
             vec![
                 field("Ignition", if bits.ignition_on { "on" } else { "OFF" }),
                 field("bMstRespRx", yes_no(bits.b_mst_resp_rx)),
@@ -108,12 +123,12 @@ pub fn view(state: &State) -> Element<'_, Message> {
         ];
         if lockout.download_lockout_minutes != 0 || lockout.login_lockout_minutes != 0 {
             rows.push(coloured(
-                "A wrong key arms this ladder: 5, 10, 20, 40, 80, 160 then 255 minutes. It \
-                 counts down only with the ignition on.",
+                "Wrong-key ladder: 5, 10, 20, 40, 80, 160, then 255 minutes. Counts down only \
+                 with ignition on.",
                 theme::warning,
             ));
         }
-        col = col.push(group("Lockout timers — DID 0x2EF", rows));
+        col = col.push(group("Lockout timers (DID 0x2EF)", rows));
     }
 
     // ── Snapshot (DID 0x2FF) ──────────────────────────────────────────────
@@ -128,7 +143,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
                     ext.marker,
                     ext.marker as char,
                     if ext.is_hardware_sample() {
-                        "  — hardware sample"
+                        "  (hardware sample)"
                     } else {
                         ""
                     }
@@ -150,18 +165,18 @@ pub fn view(state: &State) -> Element<'_, Message> {
         ];
         rows.push(if member {
             coloured(
-                "idxTun is in the allow-list, so the anti-tuning check passes.",
+                "idxTun is in the allow-list; anti-tuning check passes.",
                 theme::good,
             )
         } else {
             coloured(
                 "idxTun is NOT in the allow-list. CheckTuning forces stStatFct to 'B' and the \
-                 engine will not start; recovery needs noKeySecu, which only exists in a DFlash \
+                 engine will not start. Recovery needs noKeySecu, which only exists in a DFlash \
                  dump.",
                 theme::danger,
             )
         });
-        col = col.push(group("Snapshot — DID 0x2FF", rows));
+        col = col.push(group("Snapshot (DID 0x2FF)", rows));
     }
 
     // ── Identity ──────────────────────────────────────────────────────────
@@ -178,8 +193,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
     match snapshot.identity_checksum() {
         Some(cks) => identity.push(field("Identity checksum (0x2F9)", hex_spaced(cks))),
         None => identity.push(coloured(
-            "DID 0x2F9 did not answer, so no dump's key can be proved against this ECU without \
-             risking the lockout ladder.",
+            "DID 0x2F9 did not answer; a dump's key cannot be verified against this ECU \
+             without risking the lockout ladder.",
             theme::warning,
         )),
     }
@@ -213,12 +228,12 @@ pub fn view(state: &State) -> Element<'_, Message> {
     col.into()
 }
 
-/// The one-line answer: is this ECU released, and if not, why not.
+/// Released or not, and why.
 fn verdict(live: &crate::connection::LiveState) -> Element<'_, Message> {
     let bits = live.snapshot.raw(DID_STATUS_BITS).and_then(decode_2ee);
     let Some(bits) = bits else {
         return panel(coloured(
-            "DID 0x2EE did not answer, so whether the ECU is released cannot be said.",
+            "DID 0x2EE did not answer; release state unknown.",
             theme::unknown,
         ));
     };
@@ -227,30 +242,28 @@ fn verdict(live: &crate::connection::LiveState) -> Element<'_, Message> {
     {
         LockStatus::MasterVerified => (
             "UNLOCKED",
-            "the ECU has accepted the master — CrcMaster and the PIN both verified. Note that \
-             for authentication variants B and C full release also needs a bit DID 0x2EE does \
-             not publish.",
+            "master accepted: CrcMaster and PIN both verified. For authentication variants B \
+             and C full release also needs a bit DID 0x2EE does not publish.",
             theme::good,
         ),
         LockStatus::IgnitionOff => (
             "LOCKED",
-            "the ignition is off; the ECU does not authenticate on bench power alone.",
+            "ignition off; the ECU does not authenticate on bench power alone.",
             theme::unknown,
         ),
         LockStatus::NoMasterReply => (
             "LOCKED",
-            "no master reply — nothing is answering on CAN 0x011, which is the normal reading \
-             on a bench harness with no cluster.",
+            "no master reply on CAN 0x011. Normal on a bench harness with no cluster.",
             theme::unknown,
         ),
         LockStatus::CrcMasterRejected => (
             "LOCKED",
-            "CrcMaster was rejected — the wrong noKeySecu, idxLab or idxTun.",
+            "CrcMaster rejected: wrong noKeySecu, idxLab or idxTun.",
             theme::danger,
         ),
         LockStatus::PinRejected => (
             "LOCKED",
-            "CrcMaster was accepted but the PIN mask was rejected — the wrong noKeyMst.",
+            "CrcMaster accepted but PIN mask rejected: wrong noKeyMst.",
             theme::danger,
         ),
     };
@@ -288,8 +301,7 @@ fn minutes(value: u8) -> String {
     }
 }
 
-/// The two counters in DID `0x2FF` are quantized, so exact values above 99 do
-/// not survive; say so rather than printing a rounded number as if it were one.
+/// DID `0x2FF` counters are quantized above 99; mark those as approximate.
 fn counter(value: Option<u32>) -> String {
     match value {
         Some(n) if n < 100 => n.to_string(),

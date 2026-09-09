@@ -1,5 +1,4 @@
-//! Simos16.11 ECU flash configuration.
-//! Uses the same block_lengths as Simos18.1.
+//! Simos16.11 ECU flash configuration. Same block lengths as Simos18.1.
 
 use super::{
     BLOCK_CHECKSUMS_SIMOS, BLOCK_IDENTIFIERS_SIMOS, BLOCK_NAME_TO_NUMBER_SIMOS,
@@ -38,7 +37,6 @@ const BASE_ADDRESSES: &[(u8, u32)] = &[
     (6, 0x80840000),
 ];
 
-// Same block lengths as Simos18
 const BLOCK_LENGTHS: &[(u8, usize)] = &[
     (1, 0x23E00),
     (2, 0xFFC00),

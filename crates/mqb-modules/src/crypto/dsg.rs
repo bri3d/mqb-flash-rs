@@ -1,11 +1,13 @@
-//! DSG progressive substitution cipher.
+//! DSG progressive substitution cipher. Key table embedded from
+//! `data/mqb_dsg_key.bin`. Per byte:
 //!
-//! The key table is embedded from `data/mqb_dsg_key.bin`.
-//! A rolling offset accumulates:
-//!   offset += key[data_byte + offset & 0xFF]
-//!   offset += last_plaintext_byte
-//!   rolling_stream_offset += 0x167
-//!   offset += key[(rolling_stream_offset >> 8) & 0xFF]
+//! ```text
+//! plain = key[(cipher_byte + offset) & 0xFF]
+//! offset += plain
+//! offset += last_plaintext_byte
+//! rolling += 0x167
+//! offset += key[(rolling >> 8) & 0xFF]
+//! ```
 
 use super::BlockCrypto;
 
@@ -36,8 +38,7 @@ impl BlockCrypto for DsgCrypto {
 
     fn encrypt(&self, data: &[u8]) -> Vec<u8> {
         let key = DSG_KEY;
-        // Build inverse lookup: inv[key[i]] = i for all i.
-        // The key is a 256-byte permutation, so every byte value appears exactly once.
+        // Inverse lookup: inv[key[i]] = i. The key is a 256-byte permutation.
         let mut inv = [0u8; 256];
         for (i, &k) in key.iter().enumerate() {
             inv[k as usize] = i as u8;

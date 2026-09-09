@@ -14,14 +14,20 @@ use mqb_transport::{supports_raw_can, Interface};
 use crate::connection::{Command, Event, LiveState, MasterKeySelection, MasterUpdate};
 use crate::secrets::{hex, parse_hex, parse_u8, KeySource, SourceKind};
 
-/// The four things this tool does, one per tab.
+/// Settle time after a hard reset before re-reading.
+///
+/// Simos18 answers UDS again within two seconds; reading earlier yields a
+/// spurious "did not answer any immobilizer DID".
+const RESET_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    /// Read the immobilizer's live state. Needs no keys at all.
+    /// Read live immobilizer state; no keys needed.
     Live,
-    /// Play the instrument cluster so a bench ECU releases.
+    /// Emulate the instrument cluster.
     Master,
-    /// Write an identity: a transplant, a power class, or a VIN.
+    /// Write an identity: transplant, power class, or VIN.
     Identity,
     /// Decrypt, inspect and edit a DFlash image.
     Dflash,
@@ -42,22 +48,20 @@ impl Tab {
     pub fn blurb(self) -> &'static str {
         match self {
             Tab::Live => {
-                "Reads the immobilizer status DIDs. These are unauthenticated, so this works \
-                 against any ECU on the bus without keys or a dump."
+                "Reads the immobilizer status DIDs. Unauthenticated; needs no keys or dump."
             }
             Tab::Master => {
-                "Answers the ECU's authentication requests on CAN 0x010/0x011 the way the \
-                 instrument cluster would, so a bench ECU releases without patching the \
-                 immobilizer out."
+                "Answers the ECU's authentication requests on CAN 0x010/0x011 as the instrument \
+                 cluster would. Needs the ECU's secrets and a raw-CAN interface on the \
+                 powertrain bus."
             }
             Tab::Identity => {
-                "Writes the immobilizer record over UDS. The download needs the key the ECU \
-                 holds now; the PIN that follows it needs a master on the powertrain bus, or \
-                 the car's own cluster."
+                "Writes the immobilizer record over UDS. Needs the key the ECU holds now. The \
+                 PIN step afterwards needs a master on the powertrain bus or the car's cluster."
             }
             Tab::Dflash => {
-                "Decrypts an NVRAM image with its Device ID, shows what every channel holds, \
-                 and can write an edited immobilizer record back."
+                "Decrypts an NVRAM image with its Device ID, shows every channel, and writes an \
+                 edited immobilizer record back."
             }
         }
     }
@@ -66,9 +70,9 @@ impl Tab {
 /// Which ECU a key source describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
-    /// The ECU on the bench — its current key encrypts the download.
+    /// ECU on the bus; its current key encrypts the download.
     Target,
-    /// The identity being moved onto it.
+    /// Identity being written onto it.
     Donor,
 }
 
@@ -82,21 +86,21 @@ pub enum ManualField {
     CtDatBasFazit,
 }
 
-/// The three ways to settle on a master key.
+/// Master key selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MasterKeyMode {
     /// Read `idxLab` from DID `0x2ED` and derive the key.
     FromEcu,
-    /// Try all three and drop the ones the ECU rejects.
+    /// Try all three candidates; drop the ones the ECU rejects.
     Narrow,
     /// Use the key typed in.
     Manual,
 }
 
-/// What kind of identity write is being built.
+/// Identity write kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityMode {
-    /// Move a donor ECU's identity onto the ECU on the bus.
+    /// Write a donor ECU's identity onto the target.
     Transplant,
     /// Change only `idxTun` / PClass.
     PowerClass,
@@ -120,7 +124,7 @@ impl IdentityMode {
     }
 }
 
-/// The interfaces the tool can open.
+/// Openable interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterfaceKind {
     J2534,
@@ -129,7 +133,7 @@ pub enum InterfaceKind {
     SocketCan,
 }
 
-/// Whether the bus is open.
+/// Connection state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
     Disconnected,
@@ -142,14 +146,13 @@ impl Connection {
         matches!(self, Connection::Connected { .. })
     }
 
-    /// Whether raw CAN frames are visible, i.e. whether the master emulator can
-    /// hear the ECU at all.
+    /// Raw CAN frames visible, so the master emulator can hear the ECU.
     pub fn has_raw_can(&self) -> bool {
         matches!(self, Connection::Connected { raw_can: true, .. })
     }
 }
 
-/// The master emulator's state, as the UI sees it.
+/// Master emulator UI state.
 #[derive(Debug, Default)]
 pub struct MasterState {
     pub running: bool,
@@ -171,11 +174,11 @@ impl MasterState {
     }
 }
 
-/// The DFlash tab's state.
+/// DFlash tab state.
 #[derive(Debug, Default)]
 pub struct DflashState {
     pub selected_channel: Option<u8>,
-    /// The immobilizer record as edited, before it is written back.
+    /// Edited record, not yet written back.
     pub edited: Option<ImmoRecord>,
     pub vin_input: String,
     pub idx_tun_input: String,
@@ -203,6 +206,8 @@ pub struct State {
     pub live: Option<LiveState>,
     pub live_error: Option<String>,
     pub polling: bool,
+    /// Hard reset in flight; button disabled until the ECU is back.
+    pub resetting: bool,
 
     // Key sources
     pub target: KeySource,
@@ -240,6 +245,7 @@ impl Default for State {
             live: None,
             live_error: None,
             polling: false,
+            resetting: false,
             target: KeySource::default(),
             donor: KeySource::default(),
             master: MasterState::default(),
@@ -271,10 +277,8 @@ impl State {
         }
     }
 
-    /// Whether the interface *as configured* could carry master emulation.
-    ///
-    /// Checked before connecting so the reason is visible while the choice is
-    /// still being made, rather than after the fact.
+    /// Whether the configured interface can carry master emulation. Checked
+    /// before connecting so the UI can warn while the choice is being made.
     pub fn interface_supports_master(&self) -> bool {
         supports_raw_can(&self.interface())
     }
@@ -297,16 +301,16 @@ impl State {
         match &self.commands {
             Some(tx) => {
                 if tx.send(command).is_err() {
-                    self.note("The connection task has stopped; restart the application.");
+                    self.note("Connection task stopped; restart the application.");
                 }
             }
-            None => self.note("The connection is not ready yet."),
+            None => self.note("Connection not ready yet."),
         }
     }
 
     pub fn note(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
-        // The log is a running commentary, not an archive.
+        // Keep the last 400 lines.
         if self.log.len() > 400 {
             self.log.drain(..self.log.len() - 400);
         }
@@ -324,7 +328,7 @@ impl State {
         decode_2ff(snapshot.raw(mqb_immo::state::DID_EXTENDED)?).map(|e| e.idx_tun)
     }
 
-    /// The power-class allow-list the ECU last reported.
+    /// Power-class allow-list as the ECU last reported it.
     pub fn reported_allow_list(&self) -> Option<[u8; 5]> {
         let snapshot = &self.live.as_ref()?.snapshot;
         decode_2ff(snapshot.raw(mqb_immo::state::DID_EXTENDED)?).map(|e| e.str_var_tun)
@@ -346,6 +350,9 @@ pub enum Message {
     // Live
     RefreshPressed,
     PollingToggled(bool),
+    HardResetPressed,
+    /// Post-reset settle time elapsed; re-read state.
+    ResetSettled,
 
     // Key sources
     SourceKindChanged(Which, SourceKind),
@@ -414,6 +421,21 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::PollingToggled(on) => {
             state.polling = on;
             state.send(Command::SetPolling(on));
+        }
+
+        Message::HardResetPressed => {
+            if !state.resetting {
+                state.resetting = true;
+                state.live_error = None;
+                state.send(Command::HardReset);
+            }
+        }
+
+        Message::ResetSettled => {
+            state.resetting = false;
+            if state.connection.is_connected() {
+                state.send(Command::ReadState);
+            }
         }
 
         // ── Key sources ───────────────────────────────────────────────────
@@ -588,8 +610,7 @@ fn handle_connection_event(state: &mut State, event: Event) -> Task<Message> {
             state.note(format!("Connected on {interface}."));
             state.connection = Connection::Connected { interface, raw_can };
             state.live_error = None;
-            // One read straight away, so the screen is never blank after a
-            // successful connect.
+            // Read immediately after connecting.
             state.send(Command::ReadState);
         }
 
@@ -602,6 +623,7 @@ fn handle_connection_event(state: &mut State, event: Event) -> Task<Message> {
             state.note("Disconnected.");
             state.connection = Connection::Disconnected;
             state.polling = false;
+            state.resetting = false;
             state.master.running = false;
             state.master.latest = None;
         }
@@ -656,12 +678,28 @@ fn handle_connection_event(state: &mut State, event: Event) -> Task<Message> {
             state.confirm_download = false;
             state.download_result = Some(match result {
                 Ok(()) => Ok(
-                    "The ECU accepted the download. It is now in adaptation mode and will not \
-                     start until a master supplies noKeyMst."
+                    "ECU accepted the download. It is in adaptation mode and will not start \
+                     until a master supplies noKeyMst."
                         .to_string(),
                 ),
                 Err(e) => Err(e),
             });
+        }
+
+        Event::ResetFinished(result) => {
+            match result {
+                Ok(()) => {
+                    // Sleep here, not in the connection task: it may be
+                    // answering the ECU's authentication request meanwhile.
+                    return Task::perform(tokio::time::sleep(RESET_SETTLE), |()| {
+                        Message::ResetSettled
+                    });
+                }
+                Err(e) => {
+                    state.resetting = false;
+                    state.live_error = Some(format!("Hard reset refused: {e}"));
+                }
+            }
         }
 
         Event::Log(line) => state.note(line),
@@ -671,11 +709,11 @@ fn handle_connection_event(state: &mut State, event: Event) -> Task<Message> {
 }
 
 impl State {
-    /// A key source changed, so anything derived from it is stale.
+    /// Drop everything derived from a changed key source.
     fn after_source_change(&mut self, which: Which) {
         self.invalidate_plan();
         if which == Which::Target {
-            // The DFlash editor works on the target's dump.
+            // The DFlash editor edits the target's dump.
             self.dflash = DflashState::default();
         }
     }
@@ -726,16 +764,13 @@ impl State {
         }
     }
 
-    /// Fold the editor fields back into the record.
-    ///
-    /// The record keeps its raw bytes, so a field nobody touched cannot drift —
-    /// only what is set here changes.
+    /// Apply the editor fields to the record. Untouched fields keep their raw bytes.
     fn apply_dflash_edits(&mut self) {
         let Some(channel) = self.dflash.selected_channel else {
             return;
         };
-        // Always start from the record as it was read, so an edit that briefly
-        // fails to parse cannot compound with the previous one.
+        // Start from the record as read, so a transient parse failure cannot
+        // compound with a previous edit.
         let Some(survey) = self.target.survey.as_ref() else {
             return;
         };
@@ -799,12 +834,12 @@ impl State {
     }
 }
 
-/// Build the download for whichever identity write is selected.
+/// Build the download for the selected identity write.
 fn build_plan(state: &mut State) {
     state.invalidate_plan();
 
     let Some(target) = state.target.secrets.clone() else {
-        state.plan_error = Some("the target ECU's secrets are not available yet".into());
+        state.plan_error = Some("target ECU secrets not available".into());
         return;
     };
 
@@ -828,7 +863,7 @@ fn build_plan(state: &mut State) {
     let built = match state.identity_mode {
         IdentityMode::Transplant => {
             let Some(donor) = state.donor.secrets.clone() else {
-                state.plan_error = Some("the donor ECU's secrets are not available yet".into());
+                state.plan_error = Some("donor ECU secrets not available".into());
                 return;
             };
             adapt_plan(&target, &donor, idx_tun_override, vin_override.as_deref())
@@ -857,9 +892,8 @@ fn build_plan(state: &mut State) {
         }
     };
 
-    // The preflight needs a live reading. Without one the plan is still shown,
-    // but nothing is checked — and that is said plainly rather than left to
-    // look like a pass.
+    // Preflight needs a live reading. Without one the plan is still shown, and
+    // the absence of checks is stated so it does not read as a pass.
     match state.live.as_ref() {
         Some(live) => {
             let donor_idx_lab = if state.donor_idx_lab_input.trim().is_empty() {
@@ -885,7 +919,7 @@ fn build_plan(state: &mut State) {
 
 fn start_master(state: &mut State) -> Task<Message> {
     let Some(secrets) = state.target.secrets.clone() else {
-        state.note("Master emulation needs the ECU's secrets: load a dump, record or the fields.");
+        state.note("Master emulation needs the ECU's secrets: load a dump, record or fields.");
         return Task::none();
     };
     if !state.connection.has_raw_can() {
@@ -931,17 +965,16 @@ fn save_dflash(state: &mut State, path: PathBuf) {
         return;
     };
     let Some(keys) = state.target.keys else {
-        state.dflash.save_result = Some(Err("no Device ID, so nothing can be re-encrypted".into()));
+        state.dflash.save_result = Some(Err("no Device ID; cannot re-encrypt".into()));
         return;
     };
     let Some(dump) = state.target.dump.clone() else {
-        state.dflash.save_result = Some(Err("no DFlash image is loaded".into()));
+        state.dflash.save_result = Some(Err("no DFlash image loaded".into()));
         return;
     };
 
-    // All three copies hold the same identity and the firmware votes between
-    // them, so writing one and leaving the others would produce a dump the ECU
-    // itself disagrees with.
+    // Rewrite all three copies: the firmware votes between them, so one
+    // updated copy would be outvoted.
     let mut edited = dump;
     let mut written = Vec::new();
     for channel in mqb_nvcrypt::IMMO_CHANNELS {
@@ -954,8 +987,7 @@ fn save_dflash(state: &mut State, path: PathBuf) {
         if !existing.dat_dat_crc_ok() {
             continue;
         }
-        // Keep each copy's own trailing FEE padding: the records are not all
-        // the same length, and only the identity is shared.
+        // Keep each copy's own trailing FEE padding; record lengths differ.
         let mut copy = existing;
         copy.set_no_key_secu(record.no_key_secu());
         if let Err(e) = copy.set_vin(&record.vin()) {
@@ -977,9 +1009,7 @@ fn save_dflash(state: &mut State, path: PathBuf) {
     }
 
     if written.is_empty() {
-        state.dflash.save_result = Some(Err(
-            "no immobilizer channel could be rewritten in this image".into(),
-        ));
+        state.dflash.save_result = Some(Err("no immobilizer channel could be rewritten".into()));
         return;
     }
 
@@ -995,7 +1025,7 @@ fn save_dflash(state: &mut State, path: PathBuf) {
                 path.display()
             )));
             state.dflash.confirm_write = false;
-            // The saved image is now the one being edited.
+            // Continue editing the saved image.
             state.target.dump = Some(edited);
             if let Some(keys) = state.target.keys {
                 state.target.survey = Some(mqb_nvcrypt::ImmoChannelSurvey::read(
@@ -1004,7 +1034,7 @@ fn save_dflash(state: &mut State, path: PathBuf) {
                 ));
             }
         }
-        Err(e) => state.dflash.save_result = Some(Err(format!("could not write the file: {e}"))),
+        Err(e) => state.dflash.save_result = Some(Err(format!("could not write file: {e}"))),
     }
 }
 
@@ -1036,7 +1066,7 @@ fn hex_frame(frame: &[u8; 8]) -> String {
         .join(" ")
 }
 
-/// The three master keys, for the picker's help text.
+/// The three master key candidates, for the picker's help text.
 pub fn master_key_candidates() -> Vec<String> {
     MASTER_KEY_CANDIDATES.iter().map(|k| hex(k)).collect()
 }
@@ -1049,13 +1079,13 @@ mod tests {
     use mqb_modules::modules::simos18::S18_FLASH_INFO;
     use std::collections::HashMap;
 
-    /// The reference record from NVCRYPT.md: VIN 1VWAT7A31FC022915, idxTun 6A,
+    /// Reference record from NVCRYPT.md: VIN 1VWAT7A31FC022915, idxTun 6A,
     /// noKeyMst 2735.
     const RECORD_HEX: &str = "AAC985528F0000D43A0000F88B005967F8FBF7AF634F17CF7865F18324C3\
                               3156574154374133314643303232393135016AAA2735000000\
                               00A505000003000000BF80";
 
-    /// `update`, discarding the `Task` these tests never run.
+    /// `update`, discarding the `Task`.
     fn dispatch(state: &mut State, message: Message) {
         let _ = update(state, message);
     }
@@ -1064,10 +1094,8 @@ mod tests {
         crate::secrets::parse_hex(input).expect("valid hex")
     }
 
-    /// A different ECU for a transplant to come from.
-    ///
-    /// Derived from the reference record rather than hand-written, so its CRCs
-    /// are real — `ImmoRecord::encode` recomputes them.
+    /// Donor record for a transplant. Derived from the reference record so
+    /// `ImmoRecord::encode` produces valid CRCs.
     fn donor_hex() -> String {
         let mut record = ImmoRecord::decode(&decode_hex(RECORD_HEX)).expect("reference decodes");
         record.set_no_key_secu([
@@ -1093,7 +1121,7 @@ mod tests {
         state
     }
 
-    /// A synthetic healthy ECU on the bus, holding the reference record's key.
+    /// Synthetic healthy live reading holding the given key.
     fn healthy_live(key: [u8; 16], idx_tun: u8, allow: [u8; 5]) -> LiveState {
         let support = ImmoSupport::for_module(&S18_FLASH_INFO).unwrap();
         let challenge = [0x11u8, 0x22, 0x33, 0x44];
@@ -1129,8 +1157,7 @@ mod tests {
         state.target.secrets.as_ref().unwrap().no_key_secu
     }
 
-    /// The whole point of the Identity tab: build a plan, check it, and have
-    /// the plan encrypted under the key the ECU holds now.
+    /// Build a plan, run preflight, encrypt under the key the ECU holds now.
     #[test]
     fn a_power_class_plan_builds_and_checks() {
         let mut state = state_with_target();
@@ -1155,7 +1182,7 @@ mod tests {
         );
     }
 
-    /// The interlock that bricks silently must block in the UI too.
+    /// idxTun outside the allow-list bricks the ECU; must be a blocker.
     #[test]
     fn an_idx_tun_outside_the_allow_list_blocks() {
         let mut state = state_with_target();
@@ -1173,8 +1200,7 @@ mod tests {
                 && i.message.contains("not in this ECU's allow-list")));
     }
 
-    /// Without a live reading nothing has been checked, and the UI must not be
-    /// left holding an empty preflight that reads like a pass.
+    /// Without a live reading, an empty preflight must be stated, not shown as a pass.
     #[test]
     fn building_a_plan_without_a_live_reading_says_so() {
         let mut state = state_with_target();
@@ -1195,8 +1221,8 @@ mod tests {
         );
     }
 
-    /// Changing the keys after building a plan must throw the plan away.
-    /// Otherwise a download built for one ECU could be sent to another.
+    /// Changing the key source discards the plan; a download built for one
+    /// ECU must not be sent to another.
     #[test]
     fn changing_the_key_source_discards_the_plan() {
         let mut state = state_with_target();
@@ -1221,8 +1247,7 @@ mod tests {
         );
     }
 
-    /// Likewise for the values: changing idxTun after confirming must re-arm
-    /// the confirmation.
+    /// Changing idxTun after confirming re-arms the confirmation.
     #[test]
     fn changing_a_value_discards_the_confirmation() {
         let mut state = state_with_target();
@@ -1268,8 +1293,7 @@ mod tests {
         assert!(!plan.same_ecu);
     }
 
-    /// A VIN change needs a VIN, and a malformed one is refused rather than
-    /// producing a record with a truncated field.
+    /// A VIN change needs a VIN; a malformed one is refused.
     #[test]
     fn a_vin_change_validates_its_input() {
         let mut state = state_with_target();
@@ -1291,8 +1315,7 @@ mod tests {
         assert_eq!(plan.idx_tun, 0x6A, "only the VIN moves");
     }
 
-    /// Master emulation must refuse to start without a connection that can
-    /// carry it, rather than appearing to run and never hearing anything.
+    /// Master emulation refuses to start without secrets or raw CAN.
     #[test]
     fn master_emulation_needs_raw_can_and_secrets() {
         let mut state = State::default();
@@ -1320,8 +1343,7 @@ mod tests {
         assert!(!state.master.running);
     }
 
-    /// The interface picker knows, before connecting, which choices can carry
-    /// master emulation.
+    /// Master support is known per interface kind before connecting.
     #[test]
     fn hardware_isotp_is_known_not_to_support_the_master() {
         let mut state = State {
@@ -1340,8 +1362,7 @@ mod tests {
         }
     }
 
-    /// A download result must clear the confirmation, so a second click cannot
-    /// resend without a fresh decision.
+    /// A download result clears the confirmation; a resend needs a fresh decision.
     #[test]
     fn a_finished_download_re_arms_the_confirmation() {
         let mut state = state_with_target();
@@ -1358,8 +1379,7 @@ mod tests {
         assert!(state.download_result.as_ref().unwrap().is_ok());
     }
 
-    /// Disconnecting must not leave the UI claiming the master is still
-    /// answering the ECU.
+    /// Disconnecting clears the running master.
     #[test]
     fn disconnecting_clears_the_master() {
         let mut state = State {

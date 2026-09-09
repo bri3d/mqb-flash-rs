@@ -1,30 +1,29 @@
-//! The Hitag2-like stream cipher that protects the encrypted NVRAM channels.
+//! Hitag2-variant stream cipher for the encrypted NVRAM channels.
 //!
-//! This is the Mifare Hitag2 construction with **altered `f4a` / `f4b` / `f5c`
-//! filter tables** — the published constants do not decrypt Simos18 NVRAM, so
-//! the three tables below were recovered from the firmware.
+//! Mifare Hitag2 construction with altered `f4a` / `f4b` / `f5c` filter
+//! tables; the published constants do not decrypt Simos18 NVRAM, so the tables
+//! below were recovered from the firmware.
 //!
-//! The 6-byte key and 4-byte IV are both derived from the 12-byte Tricore
-//! Device ID ([`derive_key`] / [`derive_iv`]), which is what stops a DFlash
-//! image from being cloned onto a different ECU.
+//! The 6-byte key and 4-byte IV derive from the 12-byte Tricore Device ID
+//! ([`derive_key`] / [`derive_iv`]), binding a DFlash image to one ECU.
 //!
-//! The cipher produces a 2-byte keystream word per *serial* value, and the
-//! serial starts at the NVRAM channel number and advances by 2 per word — so
-//! every channel gets its own keystream. Because the payload is simply XORed
-//! with that keystream, [`crypt`] both encrypts and decrypts.
+//! One 2-byte keystream word per serial value; the serial starts at the NVRAM
+//! channel number and advances by 2 per word, so each channel has its own
+//! keystream. Payload is XORed with the keystream, so [`crypt`] both encrypts
+//! and decrypts.
 
-/// Filter table `f5c` — 32 entries, one bit each.
+/// Filter table `f5c`: 32 entries, one bit each.
 const F5C: [u8; 32] = [
     0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01,
     0x00, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00,
 ];
 
-/// Filter table `f4b` — 16 entries, one bit each.
+/// Filter table `f4b`: 16 entries, one bit each.
 const F4B: [u8; 16] = [
     0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
 ];
 
-/// Filter table `f4a` — 16 entries, one bit each.
+/// Filter table `f4a`: 16 entries, one bit each.
 const F4A: [u8; 16] = [
     0x01, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
 ];
@@ -62,8 +61,8 @@ pub fn derive_iv(device_id: &[u8]) -> [u8; 4] {
     ]
 }
 
-/// The non-linear filter over the shift register: five 4-bit taps feeding
-/// `f4a`/`f4b`, combined and used to index `f5c`.
+/// Non-linear filter: five 4-bit taps through `f4a`/`f4b`, combined to index
+/// `f5c`.
 fn filter(s: &State) -> u8 {
     let a = F4A[(((s[0] >> 2) & 0x0C) | ((s[0] >> 1) & 0x03)) as usize];
     let b = F4B[(((s[1] >> 1) & 0x04) | ((s[1] >> 4) & 0x08) | (s[1] & 0x03)) as usize];
@@ -93,7 +92,7 @@ fn shift_in(s: &State, new_bit: u8) -> State {
     ]
 }
 
-/// The LFSR feedback term. Note `s[4]` is deliberately untapped.
+/// LFSR feedback term. `s[4]` is untapped; this matches the firmware.
 fn feedback(s: &State) -> u8 {
     let v = (s[0].wrapping_mul(4))
         ^ s[0]
@@ -152,15 +151,11 @@ pub fn keystream_word(key: &[u8; 6], iv: &[u8; 4], serial: u16) -> [u8; 2] {
 }
 
 /// XOR `data` with the keystream for `serial`, advancing the serial by 2 per
-/// 2-byte word.
+/// 2-byte word. Encrypts and decrypts.
 ///
-/// The cipher is a pure XOR stream, so this is both the encryptor and the
-/// decryptor.
-/// The keystream comes a word at a time, so an odd-length payload has a
-/// leftover byte. It is **copied through unchanged** rather than dropped (as
-/// the reference Python does), so `crypt(crypt(x)) == x` holds for every length
-/// — the property a dump rewriter depends on. In practice that byte only ever
-/// lands in FEE padding.
+/// An odd trailing byte is copied through unchanged (the reference Python
+/// drops it) so `crypt(crypt(x)) == x` for every length; the dump rewriter
+/// depends on that. In practice the byte is always FEE padding.
 pub fn crypt(data: &[u8], key: &[u8; 6], iv: &[u8; 4], serial: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut s = serial;
@@ -183,17 +178,15 @@ mod tests {
         0x44, 0x80, 0x05, 0x11, 0x18, 0xa0, 0x48, 0x29, 0x02, 0x0c, 0x00, 0x20,
     ];
 
-    /// The key and IV the reference implementation derives for the bench ECU
-    /// whose Device ID is `4480051118a04829020c0020`.
+    /// Key and IV the reference implementation derives for Device ID
+    /// `4480051118a04829020c0020`.
     #[test]
     fn key_and_iv_derivation() {
         assert_eq!(derive_key(&DEVICE_ID), [0xdc, 0x94, 0xe1, 0x4d, 0xd9, 0x38]);
         assert_eq!(derive_iv(&DEVICE_ID), [0xf0, 0x8c, 0x79, 0x25]);
     }
 
-    /// Known-answer test for the cipher itself, pinning the recovered
-    /// `f4a`/`f4b`/`f5c` tables and the whole state machine — a transcription
-    /// slip shows up here rather than as a dump that decrypts to noise.
+    /// Known-answer test pinning the recovered tables and state machine.
     #[test]
     fn keystream_known_answers() {
         let key = derive_key(&DEVICE_ID);
@@ -214,18 +207,18 @@ mod tests {
         }
     }
 
-    /// XOR stream: encrypting twice is the identity, whatever the serial.
+    /// Encrypting twice is the identity.
     #[test]
     fn crypt_is_an_involution() {
         let key = derive_key(&DEVICE_ID);
         let iv = derive_iv(&DEVICE_ID);
         let plain: Vec<u8> = (0..104u8).collect();
         let cipher = crypt(&plain, &key, &iv, 6);
-        assert_ne!(cipher, plain, "the keystream must not be all zeroes");
+        assert_ne!(cipher, plain, "keystream must not be all zeroes");
         assert_eq!(crypt(&cipher, &key, &iv, 6), plain);
     }
 
-    /// Each channel gets its own keystream, because the serial seeds the state.
+    /// The serial seeds the state, so each channel has its own keystream.
     #[test]
     fn keystream_differs_per_channel() {
         let key = derive_key(&DEVICE_ID);
@@ -235,7 +228,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// A trailing odd byte passes through rather than being dropped.
+    /// A trailing odd byte passes through unchanged.
     #[test]
     fn odd_length_keeps_the_last_byte() {
         let key = derive_key(&DEVICE_ID);

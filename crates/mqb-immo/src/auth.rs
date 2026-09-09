@@ -1,28 +1,23 @@
-//! The immobilizer authentication protocol, and the master (cluster) emulator.
+//! Immobilizer authentication protocol and master (cluster) emulator.
 //!
-//! The engine ECU is the immobilizer **slave**; the instrument cluster is the
-//! **master**. They authenticate over two 8-byte CAN frames — the ECU asks on
-//! `0x010`, the master answers on `0x011` — using one primitive throughout:
+//! The engine ECU is the slave, the cluster the master. The ECU requests on
+//! `0x010`, the master answers on `0x011`, 8-byte frames. One primitive:
 //!
 //! ```text
 //! word = CRC32( AES128-ECB( noKeySecu, MK ‖ idxTun ‖ operandA ‖ operandB ‖ domain ) )
 //! ```
 //!
-//! Two values come out of it per exchange: `CrcSlave`, which the ECU sends, and
-//! `CrcMaster`, which the ECU expects back. Each travels with its upper two
-//! bytes XOR-masked by the sender's 2-byte PIN — `noKeySlave` one way,
-//! `noKeyMst` the other.
+//! Per exchange: `CrcSlave` (ECU sends) and `CrcMaster` (ECU expects back).
+//! Each has its upper two bytes XOR-masked by the sender's 2-byte PIN,
+//! `noKeySlave` or `noKeyMst`.
 //!
-//! Three protocol variants use that primitive, differing in who contributes
-//! entropy ([`Variant`]). The ECU tells them apart by a message-type byte, and
-//! [`classify`] does the same.
+//! Three variants differ in who contributes entropy ([`Variant`]); the ECU
+//! distinguishes them by a message-type byte, as does [`classify`].
 //!
-//! Everything a master needs comes out of the ECU's own encrypted NVRAM, which
-//! already requires the Hitag2 Device-ID keys to read — so this is a bench
-//! convenience, not a way around the immobilizer.
+//! All master inputs come from the ECU's encrypted NVRAM, which needs the
+//! Hitag2 Device-ID keys to read. Bench convenience, not a bypass.
 //!
-//! Nothing here touches a bus: [`ImmoMaster::handle_request`] takes a frame and
-//! returns a frame.
+//! No bus I/O: [`ImmoMaster::handle_request`] takes a frame, returns a frame.
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::Aes128;
@@ -35,28 +30,25 @@ pub const CAN_ID_REQUEST: u32 = 0x010;
 /// CAN identifier the master answers on.
 pub const CAN_ID_RESPONSE: u32 = 0x011;
 
-/// The fixed filler that stands in for an absent random in variant C.
-///
-/// It renders as ASCII "casc" in a decompiler, but it is not a string — the
-/// bytes are built from `mov` immediates.
+/// Fixed filler replacing the absent random in variant C. Reads as ASCII
+/// "casc" but is built from `mov` immediates, not a string.
 pub const FILLER: [u8; 4] = [0x63, 0x61, 0x73, 0x63];
 
-/// The three hard-coded 4-byte master keys, selected by `idxLab`.
+/// Master key for `idxLab == 0x0D`.
 pub const MASTER_KEY_0D: [u8; 4] = [0xb3, 0xfe, 0x92, 0x96];
 /// Master key for `idxLab == 0x10`.
 pub const MASTER_KEY_10: [u8; 4] = [0x85, 0x41, 0x22, 0x3f];
 /// Master key for every other `idxLab`.
 pub const MASTER_KEY_OTHER: [u8; 4] = [0x9c, 0xf7, 0xfe, 0xb7];
 
-/// Every master key, in the order the emulator tries them when `idxLab` is
-/// unknown.
+/// All master keys, in the order tried when `idxLab` is unknown.
 pub const MASTER_KEY_CANDIDATES: [[u8; 4]; 3] = [MASTER_KEY_0D, MASTER_KEY_10, MASTER_KEY_OTHER];
 
 /// The 4-byte master key `idxLab` selects.
 ///
-/// `idxLab` is production data from `strDatBasFazit`; it is *not* in the
-/// immobilizer NVRAM record, so a dump alone cannot say which key applies. A
-/// live ECU publishes it unauthenticated in DID `0x2ED`.
+/// `idxLab` is production data from `strDatBasFazit`, not part of the
+/// immobilizer NVRAM record. A live ECU reports it unauthenticated in DID
+/// `0x2ED`.
 pub fn master_key_for_idx_lab(idx_lab: u8) -> [u8; 4] {
     match idx_lab {
         0x0D => MASTER_KEY_0D,
@@ -67,10 +59,8 @@ pub fn master_key_for_idx_lab(idx_lab: u8) -> [u8; 4] {
 
 // ── The primitive ─────────────────────────────────────────────────────────────
 
-/// Single-block AES-128-ECB encryption.
-///
-/// The firmware's S-box and round-constant tables are the standard ones, so
-/// this is plain AES-128 with no vendor modification.
+/// Single-block AES-128-ECB. The firmware uses standard S-box and round
+/// constants; no vendor modification.
 pub fn aes128_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     let cipher = Aes128::new(key.into());
     let mut buf = *block;
@@ -78,13 +68,11 @@ pub fn aes128_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     buf
 }
 
-/// The protocol's one derived value: `CRC32(AES128(noKeySecu, block))`, 4 bytes
-/// little-endian.
+/// `CRC32(AES128(noKeySecu, block))`, 4 bytes little-endian.
 ///
-/// The block is `MK ‖ idxTun ‖ operandA ‖ operandB ‖ domain` and must come to
-/// exactly 16 bytes. `domain` is a per-message-type constant providing domain
-/// separation, which is what stops one direction's value being replayed as the
-/// other's.
+/// Block is `MK ‖ idxTun ‖ operandA ‖ operandB ‖ domain`, exactly 16 bytes.
+/// `domain` is a per-message-type constant; it prevents one direction's value
+/// being replayed as the other's.
 pub fn auth_word(
     no_key_secu: &[u8; 16],
     mk: [u8; 4],
@@ -107,20 +95,19 @@ pub fn auth_word(
     crc32fast::hash(&cipher).to_le_bytes()
 }
 
-/// Which authentication variant an exchange is using.
+/// Authentication variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
-    /// Bidirectional: both sides contribute a random, over two rounds.
+    /// Bidirectional: both randoms, two rounds.
     A,
-    /// Slave-driven: single shot, only the ECU contributes entropy.
+    /// Slave-driven: single shot, ECU random only.
     B,
-    /// Master-driven: single shot, only the master contributes entropy, and the
-    /// exchange is pipelined.
+    /// Master-driven: single shot, master random only, pipelined.
     C,
 }
 
 impl Variant {
-    /// A short label for the UI.
+    /// Short UI label.
     pub fn label(self) -> &'static str {
         match self {
             Variant::A => "A (bidirectional)",
@@ -130,7 +117,7 @@ impl Variant {
     }
 }
 
-/// `CrcMaster` — the value the ECU expects the master to produce.
+/// `CrcMaster`: the value the ECU expects from the master.
 pub fn crc_master(
     no_key_secu: &[u8; 16],
     mk: [u8; 4],
@@ -149,8 +136,7 @@ pub fn crc_master(
             &[0x0c, 0x0d, 0x0e],
         ),
         Variant::B => {
-            // The two directions are separated by using the random and its
-            // bitwise complement.
+            // Directions are separated by random vs. its bitwise complement.
             let rs = rnd_slave.expect("variant B needs the slave random");
             let inverted = rs.map(|b| b ^ 0xFF);
             auth_word(
@@ -173,7 +159,7 @@ pub fn crc_master(
     }
 }
 
-/// `CrcSlave` — the value the ECU itself produces.
+/// `CrcSlave`: the value the ECU produces.
 pub fn crc_slave(
     no_key_secu: &[u8; 16],
     mk: [u8; 4],
@@ -210,11 +196,10 @@ pub fn crc_slave(
     }
 }
 
-/// Guess the variant and round from an 8-byte ECU request frame.
+/// Variant and round of an 8-byte ECU request frame.
 ///
-/// Variants A and C carry a message-type byte in `[0]` and zeros in `[5..7]`;
-/// variant B has no type byte at all — its `[0..4]` are the ECU's random — so
-/// it is what anything else must be.
+/// A and C carry a type byte in `[0]` and zeros in `[5..7]`. B has no type
+/// byte (`[0..4]` is the ECU random), so anything else is B.
 pub fn classify(frame: &[u8; 8]) -> (Variant, u8) {
     if frame[5] == 0 && frame[6] == 0 {
         match frame[0] {
@@ -227,19 +212,19 @@ pub fn classify(frame: &[u8; 8]) -> (Variant, u8) {
     (Variant::B, 1)
 }
 
-// ── The ECU's verdict ─────────────────────────────────────────────────────────
+// ── ECU status byte ───────────────────────────────────────────────────────────
 
 /// Released: `bAuthVld && bFctEna && !bLock`.
 pub const ECU_ST_RELEASED: u8 = 0x01;
-/// `bMstKeyVld` — the PIN mask in our reply matched.
+/// `bMstKeyVld`: PIN mask in the reply matched.
 pub const ECU_ST_KEY_VALID: u8 = 0x02;
-/// `bMstCksVld` — the `CrcMaster` in our reply matched.
+/// `bMstCksVld`: `CrcMaster` in the reply matched.
 pub const ECU_ST_CKS_VALID: u8 = 0x04;
 
-/// One line summarising the ECU's status byte.
+/// One-line summary of the ECU status byte.
 pub fn describe_ecu_status(status: Option<u8>) -> String {
     let Some(st) = status else {
-        return "unknown — no status-bearing frame seen yet (variant B requests never carry one)"
+        return "unknown: no status-bearing frame seen yet (variant B requests never carry one)"
             .to_string();
     };
     let flags: Vec<&str> = [
@@ -271,10 +256,10 @@ pub fn ecu_status_hint(status: Option<u8>) -> Option<&'static str> {
         return None;
     }
     if st & ECU_ST_CKS_VALID == 0 {
-        return Some("CrcMaster rejected — wrong noKeySecu, master key (idxLab) or idxTun");
+        return Some("CrcMaster rejected: wrong noKeySecu, master key (idxLab) or idxTun");
     }
     if st & ECU_ST_KEY_VALID == 0 {
-        return Some("CrcMaster accepted, PIN mask rejected — wrong noKeyMst");
+        return Some("CrcMaster accepted, PIN mask rejected: wrong noKeyMst");
     }
     Some(
         "master fully verified but the ECU is still held: check bLock, ImoIf_bFctEna, and bit 0 \
@@ -282,17 +267,14 @@ pub fn ecu_status_hint(status: Option<u8>) -> Option<&'static str> {
     )
 }
 
-// ── The master ────────────────────────────────────────────────────────────────
+// ── Master emulator ───────────────────────────────────────────────────────────
 
-/// Source of the master's 4-byte randoms.
-///
-/// Behind a trait so tests can pin the randoms and reproduce an exchange
-/// exactly.
+/// Source of the master's 4-byte randoms. A trait so tests can pin them.
 pub trait MasterRng: Send {
     fn next_random(&mut self) -> [u8; 4];
 }
 
-/// The real thing.
+/// OS randomness.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsRandom;
 
@@ -302,7 +284,7 @@ impl MasterRng for OsRandom {
     }
 }
 
-/// A fixed sequence, cycled. For tests and for reproducing a captured exchange.
+/// Fixed sequence, cycled. For tests and replaying captured exchanges.
 #[derive(Debug, Clone)]
 pub struct FixedRng {
     values: Vec<[u8; 4]>,
@@ -324,33 +306,32 @@ impl MasterRng for FixedRng {
     }
 }
 
-/// One line of narration from the emulator, for the UI's frame log.
+/// One emulator log line for the UI frame log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterEvent {
     pub message: String,
-    /// True for lines that report a problem rather than progress.
+    /// True for problems rather than progress.
     pub is_problem: bool,
 }
 
-/// Stateful emulation of the immobilizer master (instrument cluster).
+/// Stateful immobilizer master (instrument cluster) emulator.
 ///
-/// Feed it each 8-byte request the ECU sends on [`CAN_ID_REQUEST`]; it returns
-/// the reply to send on [`CAN_ID_RESPONSE`], or `None` when no reply is due.
+/// Feed each 8-byte ECU request from [`CAN_ID_REQUEST`]; returns the reply for
+/// [`CAN_ID_RESPONSE`], or `None` when no reply is due.
 ///
-/// # Resolving `idxLab` without being told
+/// # Resolving an unknown `idxLab`
 ///
-/// `idxLab` selects the master key but is not in the NVRAM record. Two
-/// mechanisms narrow it:
+/// `idxLab` selects the master key but is not in the NVRAM record. Two ways to
+/// narrow it:
 ///
-/// * The ECU's status byte says whether the `CrcMaster` we sent was accepted,
-///   so a rejected candidate is dropped and the next tried; three candidates
+/// * The ECU status byte says whether the sent `CrcMaster` was accepted; a
+///   rejected candidate is dropped and the next tried. Three candidates
 ///   converge within three exchanges.
-/// * In variant A round 2 and in variant B the ECU transmits `CrcSlave[0..2]`
-///   unmasked, so a master holding `noKeySecu` and `idxTun` can compute the same
-///   value under each candidate and keep whichever matches — recovering
-///   `noKeySlave` from the masked half as a by-product.
+/// * In variant A round 2 and variant B the ECU sends `CrcSlave[0..2]`
+///   unmasked. With `noKeySecu` and `idxTun` known, compute it under each
+///   candidate and keep the match; `noKeySlave` falls out of the masked half.
 ///
-/// Against a live ECU none of this is needed: read `idxLab` from DID `0x2ED`.
+/// Against a live ECU, read `idxLab` from DID `0x2ED` instead.
 pub struct ImmoMaster {
     no_key_secu: [u8; 16],
     no_key_mst: [u8; 2],
@@ -366,7 +347,7 @@ pub struct ImmoMaster {
     awaiting_verdict: bool,
     exhausted_keys: bool,
     exchanges: u32,
-    /// Narration since the caller last drained it.
+    /// Log lines since the last drain.
     pub log: Vec<MasterEvent>,
 }
 
@@ -384,16 +365,16 @@ impl std::fmt::Debug for ImmoMaster {
 }
 
 impl ImmoMaster {
-    /// Build a master from an immobilizer record's secrets.
+    /// Build a master from a record's secrets.
     ///
-    /// `mk` is the 4-byte master key when it is known (read `idxLab` from DID
-    /// `0x2ED` and pass [`master_key_for_idx_lab`]); `None` starts with all
-    /// three candidates and narrows them from the ECU's own traffic.
+    /// `mk` is the master key when known (read `idxLab` from DID `0x2ED`, pass
+    /// [`master_key_for_idx_lab`]); `None` starts with all three candidates and
+    /// narrows from ECU traffic.
     pub fn new(secrets: &ImmoSecrets, mk: Option<[u8; 4]>) -> Self {
         Self::with_rng(secrets, mk, Box::new(OsRandom))
     }
 
-    /// As [`ImmoMaster::new`], with the randoms supplied by `rng`.
+    /// As [`ImmoMaster::new`], with randoms from `rng`.
     pub fn with_rng(secrets: &ImmoSecrets, mk: Option<[u8; 4]>, rng: Box<dyn MasterRng>) -> Self {
         Self {
             no_key_secu: secrets.no_key_secu,
@@ -414,54 +395,53 @@ impl ImmoMaster {
         }
     }
 
-    /// The master key currently in use.
+    /// Master key currently in use.
     pub fn master_key(&self) -> [u8; 4] {
         self.candidates[0]
     }
 
-    /// The master key, once only one candidate is left.
+    /// Master key, once only one candidate remains.
     pub fn master_key_resolved(&self) -> Option<[u8; 4]> {
         (self.candidates.len() == 1).then(|| self.candidates[0])
     }
 
-    /// Whether the ECU has accepted a `CrcMaster` from us, which confirms the
-    /// key in use.
+    /// True once the ECU has accepted a `CrcMaster` under the key in use.
     pub fn master_key_confirmed(&self) -> bool {
         self.mk_confirmed
     }
 
-    /// `noKeySlave`, recovered from an ECU reply. Not needed to authenticate —
-    /// it only protects the ECU→master direction — but it proves the crypto chain.
+    /// `noKeySlave` recovered from an ECU reply. Not needed to authenticate
+    /// (it only masks the ECU-to-master direction); proves the crypto chain.
     pub fn no_key_slave(&self) -> Option<[u8; 2]> {
         self.no_key_slave
     }
 
-    /// The variant the ECU is using, once a frame has been seen.
+    /// Variant in use, once a frame has been seen.
     pub fn variant(&self) -> Option<Variant> {
         self.variant
     }
 
-    /// The ECU's most recent status byte.
+    /// Most recent ECU status byte.
     pub fn ecu_status(&self) -> Option<u8> {
         self.ecu_status
     }
 
-    /// How many requests have been answered.
+    /// Requests handled so far.
     pub fn exchanges(&self) -> u32 {
         self.exchanges
     }
 
-    /// Whether the ECU has reported itself released.
+    /// True once the ECU reports released.
     pub fn authenticated(&self) -> bool {
         self.ecu_status.is_some_and(|st| st & ECU_ST_RELEASED != 0)
     }
 
-    /// One line describing where the ECU stands.
+    /// One-line ECU status.
     pub fn status_line(&self) -> String {
         format!("immobilizer: {}", describe_ecu_status(self.ecu_status))
     }
 
-    /// Take the narration accumulated since the last call.
+    /// Take the log lines accumulated since the last call.
     pub fn drain_log(&mut self) -> Vec<MasterEvent> {
         std::mem::take(&mut self.log)
     }
@@ -480,12 +460,12 @@ impl ImmoMaster {
         });
     }
 
-    /// A new master random, guaranteed to differ from the previous one: variant
-    /// A round 2 and variant C reject an equal pair as a replay.
+    /// New master random, never equal to the previous one: variant A round 2
+    /// and variant C reject an equal pair as a replay.
     ///
-    /// `status_bit` forces the low bit of the last byte, which variant C needs —
-    /// there byte 7 is both the last random byte and the master status word, and
-    /// `bAuthVld` tests bit 0 of it.
+    /// `status_bit` sets bit 0 of the last byte. Variant C needs it: byte 7 is
+    /// both the last random byte and the master status word, and `bAuthVld`
+    /// tests its bit 0.
     fn fresh_random(&mut self, status_bit: bool) -> [u8; 4] {
         let mut r = self.rng.next_random();
         if status_bit {
@@ -507,8 +487,8 @@ impl ImmoMaster {
         ]
     }
 
-    /// Record the ECU's verdict on the reply we last sent, and rotate the
-    /// master-key candidate when it says the `CrcMaster` was wrong.
+    /// Record the ECU's verdict on the last reply; rotate the master-key
+    /// candidate when `CrcMaster` was rejected.
     fn note_status(&mut self, st: u8) {
         if Some(st) != self.ecu_status {
             let line = describe_ecu_status(Some(st));
@@ -522,7 +502,7 @@ impl ImmoMaster {
         self.ecu_status = Some(st);
 
         if !self.awaiting_verdict {
-            return; // Nothing of ours has been judged yet.
+            return; // No reply of ours has been judged yet.
         }
         self.awaiting_verdict = false;
 
@@ -538,12 +518,12 @@ impl ImmoMaster {
             ));
         } else if !self.exhausted_keys {
             self.exhausted_keys = true;
-            self.warn("every master key was rejected — check noKeySecu and idxTun");
+            self.warn("every master key was rejected; check noKeySecu and idxTun");
         }
     }
 
-    /// Narrow the master-key candidates against the ECU's own `CrcSlave`, whose
-    /// low two bytes travel unmasked, and recover `noKeySlave` from the rest.
+    /// Narrow master-key candidates against the ECU's `CrcSlave` (low two bytes
+    /// unmasked); recover `noKeySlave` from the masked half.
     fn observe_slave_response(
         &mut self,
         cs_low: [u8; 2],
@@ -575,9 +555,7 @@ impl ImmoMaster {
             .collect();
 
         if survivors.is_empty() {
-            self.warn(
-                "CrcSlave matched no master key — stale randoms, or a wrong noKeySecu / idxTun",
-            );
+            self.warn("CrcSlave matched no master key: stale randoms, or wrong noKeySecu / idxTun");
             return;
         }
 
@@ -593,17 +571,16 @@ impl ImmoMaster {
         }
     }
 
-    /// Consume one ECU→master frame and produce the master→ECU reply.
+    /// Consume one ECU-to-master frame; produce the master-to-ECU reply.
     pub fn handle_request(&mut self, frame: &[u8; 8]) -> Option<[u8; 8]> {
         let (variant, round) = classify(frame);
         self.variant = Some(variant);
         self.exchanges += 1;
 
         match (variant, round) {
-            // Round 1: the ECU published its random; our reply carries ours and
-            // the response over both. Byte 7 is the last random byte, not a
-            // status word — variant A is the one path where bAuthVld does not
-            // test RX[7] & 1.
+            // Round 1: ECU sent its random; reply carries ours plus CrcMaster
+            // over both. Byte 7 is the last random byte, not a status word:
+            // variant A is the one path where bAuthVld does not test RX[7] & 1.
             (Variant::A, 1) => {
                 let rs = take4(&frame[1..5]);
                 self.rnd_slave = Some(rs);
@@ -621,9 +598,9 @@ impl ImmoMaster {
                 Some(join(self.mask(cm), rm))
             }
 
-            // Round 2: the ECU is proving itself, and byte 7 is its verdict on
-            // our last reply. Bytes 1..3 hold a real CrcSlave only once it has
-            // released; otherwise they are fresh randoms.
+            // Round 2: ECU sends CrcSlave; byte 7 is its verdict on our last
+            // reply. Bytes 1..5 hold a real CrcSlave only once released;
+            // otherwise fresh randoms.
             (Variant::A, _) => {
                 self.note_status(frame[7]);
                 if let (Some(rs), Some(rm)) = (self.rnd_slave, self.rnd_master) {
@@ -639,10 +616,9 @@ impl ImmoMaster {
                 None
             }
 
-            // Only the ECU has a random, so byte 7 of our reply is purely the
-            // master status word and its bit 0 must be set for bAuthVld.
-            // Variant B requests carry no status byte of their own, so the
-            // CrcSlave in them is always real.
+            // Only the ECU has a random; byte 7 of our reply is purely the
+            // master status word, bit 0 required for bAuthVld. B requests carry
+            // no status byte, so their CrcSlave is always real.
             (Variant::B, _) => {
                 let rs = take4(&frame[0..4]);
                 self.rnd_slave = Some(rs);
@@ -674,9 +650,9 @@ impl ImmoMaster {
                 ])
             }
 
-            // Pipelined: byte 7 judges the previous reply and bytes 1..5 answer
-            // that same exchange, while our reply carries the next random in
-            // bytes 4..8, where byte 7 doubles as the status word.
+            // Pipelined: byte 7 judges the previous reply, bytes 1..5 answer
+            // that exchange. Our reply carries the next random in bytes 4..8;
+            // byte 7 doubles as the status word.
             (Variant::C, _) => {
                 self.note_status(frame[7]);
                 if let Some(rm) = self.rnd_master {
@@ -723,7 +699,7 @@ mod tests {
     use super::*;
     use mqb_nvcrypt::{ImmoRecord, StStatFct};
 
-    /// The reference NVRAM record from NVCRYPT.md.
+    /// Reference NVRAM record from NVCRYPT.md.
     fn secrets() -> ImmoSecrets {
         ImmoSecrets {
             no_key_secu: [
@@ -749,8 +725,7 @@ mod tests {
         Box::new(FixedRng::new(values.to_vec()))
     }
 
-    /// FIPS-197 C.1. The cipher is the library's, so this pins our wiring of
-    /// it — key and block byte order in particular.
+    /// FIPS-197 C.1; pins key and block byte order.
     #[test]
     fn aes_fips197_vector() {
         let key: [u8; 16] = std::array::from_fn(|i| i as u8);
@@ -780,17 +755,17 @@ mod tests {
         assert_eq!(classify(&[0x01, 1, 2, 3, 4, 0, 0, 0]), (Variant::A, 1));
         assert_eq!(classify(&[0x02, 1, 2, 3, 4, 0, 0, 7]), (Variant::A, 2));
         assert_eq!(classify(&[0x03, 1, 2, 3, 4, 0, 0, 7]), (Variant::C, 1));
-        // No type byte and a full frame: variant B.
+        // No type byte, full frame: B.
         assert_eq!(
             classify(&[0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4]),
             (Variant::B, 1)
         );
-        // A type byte but non-zero [5..7] is still variant B.
+        // Type byte but non-zero [5..7]: still B.
         assert_eq!(classify(&[0x01, 1, 2, 3, 4, 9, 9, 0]), (Variant::B, 1));
     }
 
-    /// A variant A reply must satisfy the ECU's own verification, re-implemented
-    /// here from the firmware rather than reusing our helper's output.
+    /// A variant A reply must pass the ECU's verification as the firmware does
+    /// it.
     #[test]
     fn variant_a_reply_satisfies_the_ecus_check() {
         let s = secrets();
@@ -821,13 +796,12 @@ mod tests {
         assert_eq!(reply[3], cm[3] ^ (s.no_key_mst & 0xFF) as u8);
     }
 
-    /// Consecutive master randoms must differ, or variant A round 2 and
-    /// variant C reject the exchange as a replay.
+    /// Consecutive master randoms must differ; variant A round 2 and variant C
+    /// reject an equal pair as a replay.
     #[test]
     fn master_randoms_are_never_repeated() {
         let s = secrets();
-        // An RNG that always returns the same value — the worst case the
-        // freshness guard exists for.
+        // Constant RNG: worst case for the freshness guard.
         let mut m = ImmoMaster::with_rng(&s, Some(MASTER_KEY_OTHER), fixed(&[[7, 7, 7, 7]]));
         let mut seen = Vec::new();
         for _ in 0..8 {
@@ -842,9 +816,8 @@ mod tests {
         );
     }
 
-    /// Variant C overloads byte 7: it is the last random byte *and* the master
-    /// status word, and `bAuthVld` tests bit 0 — so it must never come out even,
-    /// whatever the RNG says.
+    /// Variant C byte 7 is both the last random byte and the status word;
+    /// `bAuthVld` tests bit 0, so it must be set regardless of the RNG.
     #[test]
     fn variant_c_forces_the_status_bit() {
         let s = secrets();
@@ -853,8 +826,8 @@ mod tests {
         assert_eq!(reply[7] & ECU_ST_RELEASED, ECU_ST_RELEASED);
     }
 
-    /// Variant B's reply carries the status word in byte 7, with bit 0 set, and
-    /// derives CrcMaster from the *complement* of the ECU's random.
+    /// Variant B reply: status word in byte 7 with bit 0 set; CrcMaster from
+    /// the complement of the ECU random.
     #[test]
     fn variant_b_reply_shape() {
         let s = secrets();
@@ -879,8 +852,8 @@ mod tests {
         assert_ne!(reply[7] & ECU_ST_RELEASED, 0, "bit 0 gates bAuthVld");
     }
 
-    /// A master that does not know `idxLab` must recover it from the ECU's own
-    /// CrcSlave bytes, and get `noKeySlave` for free.
+    /// With `idxLab` unknown, recover the master key and `noKeySlave` from
+    /// the ECU's CrcSlave bytes.
     #[test]
     fn recovers_the_master_key_and_no_key_slave_from_traffic() {
         let s = secrets();
@@ -894,7 +867,7 @@ mod tests {
             .unwrap();
         let rm = take4(&r1[4..8]);
 
-        // The ECU replies as a released variant-A slave would.
+        // ECU replies as a released variant A slave.
         let cs = crc_slave(
             &s.no_key_secu,
             truth_mk,
@@ -920,8 +893,7 @@ mod tests {
         assert!(m.master_key_confirmed());
     }
 
-    /// A rejected CrcMaster must move the emulator on to the next candidate
-    /// rather than stalling on the first.
+    /// A rejected CrcMaster moves to the next candidate.
     #[test]
     fn rotates_the_master_key_when_the_ecu_rejects_it() {
         let s = secrets();
@@ -936,15 +908,14 @@ mod tests {
         assert!(!m.master_key_confirmed());
         assert!(!m.authenticated());
 
-        // ... and a released status confirms the key and reads as unlocked.
+        // A released status confirms the key.
         m.handle_request(&[0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0]);
         m.handle_request(&[0x02, 0, 0, 0, 0, 0, 0, 0x07]);
         assert!(m.master_key_confirmed());
         assert!(m.authenticated());
     }
 
-    /// Running out of candidates has to say so, once, rather than silently
-    /// retrying the last one forever.
+    /// Exhausting the candidates is reported once.
     #[test]
     fn reports_when_every_master_key_is_rejected() {
         let s = secrets();
@@ -962,8 +933,7 @@ mod tests {
         assert!(exhausted[0].is_problem);
     }
 
-    /// The status decoders must name the right culprit, because that is what a
-    /// user acts on.
+    /// Status hints name the failing input.
     #[test]
     fn status_hints_name_the_culprit() {
         assert!(describe_ecu_status(Some(0x07)).starts_with("UNLOCKED"));
@@ -980,7 +950,7 @@ mod tests {
         assert!(describe_ecu_status(None).contains("no status-bearing frame"));
     }
 
-    /// The secrets a master needs come straight out of a decoded record.
+    /// A master builds from a decoded record's secrets.
     #[test]
     fn builds_from_a_decoded_record() {
         let hex = "AAC985528F0000D43A0000F88B005967F8FBF7AF634F17CF7865F18324C3\

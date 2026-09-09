@@ -1,13 +1,11 @@
-//! Simos18 NVRAM: the DFlash-backed EEPROM emulation and its crypto.
+//! Simos18 NVRAM: DFlash-backed EEPROM emulation and its crypto.
 //!
-//! Simos18 gives the application software an "NVRAM" of 127 channels emulated
-//! in the Tricore's DFlash. Some channels are encrypted with a Hitag2 variant
-//! keyed by the ECU's 12-byte Tricore Device ID — which is what stops a DFlash
-//! image from being cloned onto a different ECU. Channels 6, 7 and 8 hold three
-//! identical copies of the **immobilizer record**.
+//! 127 channels emulated in Tricore DFlash. Some channels are encrypted with a
+//! Hitag2 variant keyed by the 12-byte Tricore Device ID, so a DFlash image is
+//! bound to one ECU. Channels 6, 7 and 8 hold three identical copies of the
+//! immobilizer record.
 //!
-//! Everything here works from an image on disk; nothing in this crate talks to
-//! an ECU.
+//! Works on an image on disk only; nothing here talks to an ECU.
 //!
 //! ```no_run
 //! use mqb_nvcrypt::{Dump, Hitag2Keys, ImmoRecord, IMMO_CHANNELS};
@@ -43,15 +41,14 @@ pub use record::{
     ImmoRecord, ImmoSecrets, RecordError, StStatFct, CHANNEL_RECORD_LEN, MIN_RECORD_LEN, VIN_LEN,
 };
 
-/// The NVRAM channels that carry the immobilizer record. All three hold an
-/// identical copy; the firmware votes between them.
+/// NVRAM channels carrying the immobilizer record. All three hold an identical
+/// copy; the firmware votes between them.
 pub const IMMO_CHANNELS: [u8; 3] = [6, 7, 8];
 
-/// Find the immobilizer record in a dump, trying each of channels 6/7/8 in turn.
+/// First immobilizer record found in channels 6/7/8 whose `datDat` CRC holds.
 ///
-/// A channel counts only when its `datDat` CRC checks out, which is the
-/// definitive proof that the Device ID was right — the CRC covers every
-/// identity field, so a wrong key cannot pass it.
+/// The `datDat` CRC covers every identity field, so it is the test that the
+/// Device ID was right.
 pub fn immo_record_from_dump(dump: &Dump, keys: &Hitag2Keys) -> Option<ImmoRecord> {
     IMMO_CHANNELS.iter().find_map(|&channel| {
         let analysis = dump.analyze_channel(channel, Some(keys))?;
@@ -63,13 +60,11 @@ pub fn immo_record_from_dump(dump: &Dump, keys: &Hitag2Keys) -> Option<ImmoRecor
 }
 
 /// Which of channels 6/7/8 carry a readable immobilizer record, and whether
-/// they agree.
-///
-/// The firmware votes between the three copies, so a disagreement is worth
-/// surfacing rather than silently taking the first one that parses.
+/// they agree. The firmware votes between the copies, so disagreement is
+/// reported rather than resolved silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImmoChannelSurvey {
-    /// Per channel: the record, when it decrypted and its CRC held.
+    /// Per channel: the record, when it decrypted and its `datDat` CRC held.
     pub records: Vec<(u8, Option<ImmoRecord>)>,
 }
 
@@ -99,16 +94,16 @@ impl ImmoChannelSurvey {
             .collect()
     }
 
-    /// The first valid record, which is the one the tools act on.
+    /// The first valid record; the one the tools act on.
     pub fn first_valid(&self) -> Option<&ImmoRecord> {
         self.records.iter().find_map(|(_, r)| r.as_ref())
     }
 
-    /// True when every readable copy holds the same identity.
+    /// True when every readable copy holds the same `datDat`.
     ///
-    /// Only `datDat` is compared: the three channels are separate FEE records
-    /// of slightly different lengths, so their trailing padding legitimately
-    /// differs and comparing whole payloads would report a false disagreement.
+    /// Only `datDat` is compared: the three FEE records differ in length and
+    /// trailing padding, so whole-payload comparison would report false
+    /// disagreement.
     pub fn copies_agree(&self) -> bool {
         let mut valid = self.records.iter().filter_map(|(_, r)| r.as_ref());
         let Some(first) = valid.next() else {
@@ -117,10 +112,7 @@ impl ImmoChannelSurvey {
         valid.all(|r| r.dat_dat_bytes() == first.dat_dat_bytes())
     }
 
-    /// Copies whose `datDat` differs from the first readable one.
-    ///
-    /// The firmware votes between the three, so a split decision is worth
-    /// naming rather than silently resolving.
+    /// Channels whose `datDat` differs from the first readable one.
     pub fn disagreeing_channels(&self) -> Vec<u8> {
         let Some(first) = self.first_valid() else {
             return Vec::new();

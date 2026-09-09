@@ -1,4 +1,4 @@
-//! No-op crypto passthrough (no encryption/decryption).
+//! No-op crypto passthrough.
 
 use super::BlockCrypto;
 

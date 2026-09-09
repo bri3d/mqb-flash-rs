@@ -1,34 +1,23 @@
-//! The Simos18 immobilizer: its state, its authentication protocol, and its
-//! diagnostic path.
+//! Simos18 immobilizer: status decoding, authentication protocol, diagnostic path.
 //!
-//! The immobilizer has two entirely separate interfaces, and this crate covers
-//! both:
+//! * [`auth`]: ECU (slave) / cluster (master) challenge-response over 8-byte CAN
+//!   frames on `0x010` / `0x011`. [`auth::ImmoMaster`] emulates the cluster.
+//! * [`diag`]: `ImoComDiag`, plain UDS DIDs, no SecurityAccess, no extended
+//!   session. Reads and writes the identity.
+//! * [`state`]: decodes the unauthenticated status DIDs and applies the
+//!   pre-flight rules. Shared by the flash wizard and the immobilizer tool.
+//! * [`adapt`]: builds a download plan that moves an identity onto an ECU.
 //!
-//! * **Authentication** ([`auth`]) — a challenge/response between the ECU
-//!   (slave) and the instrument cluster (master) over two 8-byte CAN frames on
-//!   `0x010` / `0x011`. [`auth::ImmoMaster`] plays the cluster's side.
-//! * **Diagnostics** ([`diag`]) — `ImoComDiag`, running on plain UDS DIDs with
-//!   no SecurityAccess and no extended session. This is where an identity is
-//!   read and written.
+//! All keys come from the ECU's encrypted NVRAM ([`mqb_nvcrypt`]), which needs
+//! the Hitag2 Device-ID keys to read.
 //!
-//! On top of those sits [`state`], which decodes the unauthenticated status
-//! DIDs and applies the pre-flight rules that say whether an ECU will start.
-//! The flash wizard and the standalone immobilizer tool share it, so both judge
-//! an ECU by the same reasoning. [`adapt`] combines the two interfaces into a
-//! plan for moving an identity onto an ECU.
-//!
-//! Every key in here comes out of the ECU's own encrypted NVRAM (see
-//! [`mqb_nvcrypt`]), which already requires the Hitag2 Device-ID keys to read.
-//!
-//! Nothing in this crate talks to a bus: it takes bytes and produces bytes.
-//! Reading DIDs over UDS is `mqb_flash_uds::immo`; carrying authentication
-//! frames is the caller's job.
+//! No bus I/O here. UDS DID reads are in `mqb_flash_uds::immo`; authentication
+//! frames are carried by the caller.
 //!
 //! # Scope
 //!
-//! All of this was derived from Simos18 and only Simos18. That gate is enforced
-//! by [`state::ImmoSupport`], which is required to build a
-//! [`state::ImmoSnapshot`] and is only handed out for that module.
+//! Simos18 only. [`state::ImmoSupport`] is required to build a
+//! [`state::ImmoSnapshot`] and is only issued for that module.
 
 pub mod adapt;
 pub mod auth;
@@ -55,6 +44,6 @@ pub use state::{
     TuningStatus, IMMO_DIDS, IMMO_DIDS_FULL,
 };
 
-// Re-exported so a caller can go from a DFlash image to a live exchange without
-// naming a second crate.
+// Re-exported so callers can go from a DFlash image to a live exchange without
+// depending on mqb_nvcrypt directly.
 pub use mqb_nvcrypt::{Dump, Hitag2Keys, ImmoRecord, ImmoSecrets, StStatFct, IMMO_CHANNELS};

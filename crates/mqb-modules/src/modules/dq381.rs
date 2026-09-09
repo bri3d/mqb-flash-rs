@@ -23,7 +23,7 @@ const SA2_SCRIPT: &[u8] = &[
     0x68, 0x06, 0x81, 0x4A, 0x05, 0x87, 0x6B, 0x5F, 0x7D, 0xD5, 0x49, 0x4C,
 ];
 
-/// Base addresses used by dq381_checksum to locate data.
+/// Base addresses used by the DQ381 checksum to locate data.
 pub const BLOCK_BASE_ADDRESSES: &[(u8, u32)] = &[(1, 0x010200), (2, 0x030200), (3, 0x140200)];
 
 const BLOCK_LENGTHS: &[(u8, usize)] = &[
@@ -49,7 +49,7 @@ const BINFILE_LAYOUT: &[(u8, usize)] = &[(1, 0x010200), (2, 0x030200), (3, 0x140
 const BLOCK_NAME_TO_NUMBER: &[(&str, u8)] = &[("BOOT", 1), ("ASW", 2), ("CAL", 3)];
 
 pub static DQ381_FLASH_INFO: FlashInfo = FlashInfo {
-    base_addresses: &[], // DQ381 checksum uses its own base addresses
+    base_addresses: &[], // checksum uses BLOCK_BASE_ADDRESSES
     block_lengths: BLOCK_LENGTHS,
     sa2_script: SA2_SCRIPT,
     block_names_frf: BLOCK_NAMES_FRF,
@@ -64,7 +64,7 @@ pub static DQ381_FLASH_INFO: FlashInfo = FlashInfo {
     project_name: "F",
     crypto: &DQ381_CRYPTO,
     block_name_to_number: BLOCK_NAME_TO_NUMBER,
-    checksum_block_location: &[], // DQ381 uses its own checksum logic
+    checksum_block_location: &[], // DQ381 checksum has no header location
     patch_info: None,
     checksum_kind: ChecksumKind::Dq381,
     lzss10_odx: false,
